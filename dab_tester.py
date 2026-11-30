@@ -45,8 +45,8 @@ class DabTester:
     # -----------------------------
     # Core send/request wrapper
     # -----------------------------
-    def execute_cmd(self,device_id,dab_request_topic,dab_request_body="{}"):
-        self.dab_client.request(device_id,dab_request_topic,dab_request_body)
+    def execute_cmd(self,device_id,dab_request_topic,dab_request_body="{}",timeout=90):
+        self.dab_client.request(device_id,dab_request_topic,dab_request_body,timeout)
         if self.dab_client.last_error_code() == 200:
             return 0
         else:
