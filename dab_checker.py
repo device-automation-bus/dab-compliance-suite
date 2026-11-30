@@ -19,18 +19,18 @@ class DabChecker:
         # --- Patch dab_tester.execute_cmd to intercept real sends ---
         original_execute_cmd = dab_tester.execute_cmd  # bound method
 
-        def _patched_execute_cmd(_self, device_id, dab_topic, dab_body):
+        def _patched_execute_cmd(_self, device_id, dab_topic, dab_body, timeout=90):
             # Intercept only system/settings/set
             try:
                 if dab_topic == "system/settings/set":
                     adjusted = self.__maybe_adjust_settings_set_payload(dab_body)
                     # Persist what we are *actually* sending so checker can validate against it
                     self._last_effective_settings_payload = adjusted if isinstance(adjusted, str) else json.dumps(adjusted)
-                    return original_execute_cmd(device_id, dab_topic, adjusted)
+                    return original_execute_cmd(device_id, dab_topic, adjusted, timeout)
             except Exception as e:
                 self.logger.warn(f"[SET precheck] execute_cmd patch error: {e}")
             # For all other topics, just forward
-            return original_execute_cmd(device_id, dab_topic, dab_body)
+            return original_execute_cmd(device_id, dab_topic, dab_body, timeout)
 
         # Bind the patched function as a method on this dab_tester instance
         dab_tester.execute_cmd = types.MethodType(_patched_execute_cmd, dab_tester)
@@ -328,10 +328,10 @@ class DabChecker:
             self.logger.warn(f"[SET precheck] Payload adjust error: {e}")
             return dab_body
 
-    def __execute_cmd(self, device_id, dab_topic, dab_body):
+    def __execute_cmd(self, device_id, dab_topic, dab_body, timeout=90):
         # verbose detail about the command being sent
         self.logger.info(f"Sending request to '{dab_topic}' for device '{device_id}'.")
-        code = self.dab_tester.execute_cmd(device_id, dab_topic, dab_body)
+        code = self.dab_tester.execute_cmd(device_id, dab_topic, dab_body, timeout)
         dab_response = self.dab_tester.dab_client.response()
         if code == 0:
             self.logger.ok(f"Received a valid response from '{dab_topic}'.")
@@ -777,6 +777,8 @@ class DabChecker:
                 return self.__check_app_telemetry_stop(device_id, dab_request_body)
             case 'system/logs/stop-collection':
                 return self.__check_logs_chunks(device_id, dab_request_body)
+            case 'system/network-reset':
+                return self.__check_network_reset(device_id)
             case _:
                 return True, ""
 
@@ -802,6 +804,23 @@ class DabChecker:
 
         checker_log = f"\napplication {appId} State, Expected: {expected_state}, Actual: {actual_state}\n"
         return validate_result, checker_log
+
+    def __check_network_reset(self, device_id, attempts=5, timeout=5):
+        # DAB must remain functional after the reset (spec 5.3). The network
+        # drops shortly after the response, so give it time to go down, then
+        # poll device/info while the device and the broker reconnect. Each
+        # poll waits at most `timeout` seconds, so an unreachable device fails
+        # after about 80 s instead of more than 8 minutes.
+        # The reset itself (saved networks, IP settings) is not visible
+        # through DAB; the functional network-reset tests check it.
+        sleep(15)
+        for attempt in range(1, attempts + 1):
+            if self.__execute_cmd(device_id, "device/info", "{}", timeout):
+                return True, (f"\nDAB responded to device/info after network reset (attempt {attempt}/{attempts}). "
+                              "The reset effects are checked by the functional network-reset tests.\n")
+            if attempt < attempts:
+                sleep(10)
+        return False, f"\nDAB did not respond to device/info after network reset ({attempts} attempts)\n"
 
     def __check_system_settings_set(self, device_id, dab_request_body):
         dab_check_topic = "system/settings/get"

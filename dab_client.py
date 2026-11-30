@@ -56,7 +56,7 @@ class DabClient:
         except Exception as e:
             handle_connection_error(broker_address, broker_port, e)
     
-    def request(self,device_id,operation,msg="{}"):
+    def request(self,device_id,operation,msg="{}",timeout=90):
         # Send request and block until get the response or timeout
         topic = "dab/" + device_id+"/" + operation
         response_topic = f"dab/_response/{uuid.uuid4().hex}"
@@ -75,7 +75,7 @@ class DabClient:
         properties=Properties(PacketTypes.PUBLISH)
         properties.ResponseTopic=response_topic
         self.__client.publish(topic,msg,properties=properties)
-        if not (self.__lock.acquire(timeout = 90)):
+        if not (self.__lock.acquire(timeout = timeout)):
             self.__code = 100
         try:
             self.__client.message_callback_remove(response_topic)
