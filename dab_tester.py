@@ -1270,9 +1270,20 @@ class DabTester:
 
             if response:
                 resp_json = json.loads(response)
-                self.dab_version = resp_json.get("DAB Version", "2.0")
-                DAB_VERSION = self.dab_version
-                self.logger.info(f"DAB version detected: {self.dab_version}.")
+                # The version response lists every DAB version the device supports; use the highest
+                valid_versions = []
+                for v in resp_json.get("versions") or []:
+                    try:
+                        valid_versions.append((Version(str(v)), str(v)))
+                    except InvalidVersion:
+                        self.logger.warn(f"Ignoring invalid DAB version '{v}' in the version response.")
+                if valid_versions:
+                    self.dab_version = max(valid_versions)[1]
+                    DAB_VERSION = self.dab_version
+                    self.logger.info(f"DAB version detected: {self.dab_version}.")
+                else:
+                    self.logger.warn(f"The DAB version response has no valid 'versions' entry: {response}. Defaulting to 2.0.")
+                    self.dab_version = "2.0"
             else:
                 self.logger.warn("The DAB version check returned an empty response. Defaulting to 2.0.")
                 self.dab_version = "2.0"
