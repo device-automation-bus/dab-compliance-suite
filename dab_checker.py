@@ -15,6 +15,8 @@ class DabChecker:
 
         # Keep track of the last payload actually sent for system/settings/set
         self._last_effective_settings_payload = None
+        # Keep track of the dynamically selected ContentEntry for content/open post-check
+        self._last_opened_content_entry = None
 
         # --- Patch dab_tester.execute_cmd to intercept real sends ---
         original_execute_cmd = dab_tester.execute_cmd  # bound method
@@ -743,6 +745,90 @@ class DabChecker:
                 appId = request_body['appId']
                 self.__execute_cmd(device_id, 'app-telemetry/stop', json.dumps({"appId": appId}, indent = 4))
 
+    def resolve_content_open_entry(self, device_id):
+        """
+        Resolve a live ContentEntry for positive content/open conformance testing:
+          1) Reuse cached entries from earlier content/recommendations or content/search runs.
+          2) If cache is empty, fetch live entries via content/recommendations, falling back
+             to content/search ({"searchText": "home"}).
+        Returns: (entry_dict | None, ValidateCode, log_message)
+        """
+        self._last_opened_content_entry = None
+        em = EnforcementManager()
+        entries = em.get_available_content_entries()
+        source = "cached content entries"
+
+        if not entries:
+            fetch_plan = [
+                ("content/recommendations", "{}"),
+                ("content/search", json.dumps({"searchText": "home"})),
+            ]
+            saw_501 = 0
+            attempted = 0
+            for fetch_topic, fetch_body in fetch_plan:
+                if em.get_supported_operations() and not em.is_operation_supported(fetch_topic):
+                    saw_501 += 1
+                    continue
+                attempted += 1
+                self.logger.info(f"[content/open precheck] Fetching available content via '{fetch_topic}'.")
+                resp = self.__execute_cmd(device_id, fetch_topic, fetch_body)
+                if not resp:
+                    if self.dab_tester.dab_client.last_error_code() == 501:
+                        saw_501 += 1
+                    continue
+                raw_entries = resp.get("entries") if isinstance(resp, dict) else None
+                if isinstance(raw_entries, list) and raw_entries:
+                    em.add_available_content_entries(raw_entries)
+                    entries = em.get_available_content_entries()
+                    if entries:
+                        source = fetch_topic
+                        break
+
+            if not entries:
+                if saw_501 >= len(fetch_plan) or (attempted == 0 and saw_501 > 0):
+                    return (
+                        None,
+                        ValidateCode.UNSUPPORT,
+                        "\ncontent/open precheck: content/recommendations and content/search are unsupported; "
+                        "cannot discover a live entryId.\n",
+                    )
+                return (
+                    None,
+                    ValidateCode.UNCERTAIN,
+                    "\ncontent/open precheck: no available content entries returned by content/recommendations "
+                    "or content/search; cannot select a live entryId.\n",
+                )
+
+        # Prefer YouTube (if available in entries), then any installed app, else first valid entry.
+        selected = None
+        preferred_yt = "youtube"
+        try:
+            import config as dab_config
+            preferred_yt = (dab_config.apps.get("youtube") or "YouTube").strip().lower()
+        except Exception:
+            pass
+        for item in entries:
+            if (item.get("appId") or "").strip().lower() == preferred_yt:
+                selected = item
+                break
+        if selected is None:
+            supported_apps = em.get_supported_applications() if hasattr(em, "get_supported_applications") else getattr(em, "supported_applications", set())
+            supported_lower = {a.strip().lower() for a in supported_apps if isinstance(a, str)}
+            if supported_lower:
+                for item in entries:
+                    if (item.get("appId") or "").strip().lower() in supported_lower:
+                        selected = item
+                        break
+        if selected is None:
+            selected = entries[0]
+
+        self._last_opened_content_entry = selected
+        precheck_log = (
+            f"\n[content/open precheck] Selected live entry from {source}: "
+            f"entryId={selected['entryId']!r}, appId={selected.get('appId')!r}, title={selected.get('title')!r}\n"
+        )
+        return selected, ValidateCode.SUPPORT, precheck_log
+
     def check(self, device_id, dab_request_topic, dab_request_body):
         """
         Checks if the request DAB operation is executed correctly on the target.
@@ -777,8 +863,45 @@ class DabChecker:
                 return self.__check_app_telemetry_stop(device_id, dab_request_body)
             case 'system/logs/stop-collection':
                 return self.__check_logs_chunks(device_id, dab_request_body)
+            case 'content/open':
+                return self.__check_content_open(device_id, dab_request_body)
             case _:
                 return True, ""
+
+    def __check_content_open(self, device_id, dab_request_body):
+        entry = self._last_opened_content_entry
+        self._last_opened_content_entry = None
+        if not isinstance(entry, dict):
+            return True, ""
+        app_id = (entry.get("appId") or "").strip()
+        if not app_id:
+            return True, ""
+
+        em = EnforcementManager()
+        if em.get_supported_operations() and not em.is_operation_supported("applications/get-state"):
+            return True, f"\ncontent/open post-check skipped: applications/get-state not supported on device.\n"
+
+        dab_check_body = json.dumps({"appId": app_id})
+        actual_state = "UNKNOWN"
+        for attempt in range(2):
+            dab_response = self.__execute_cmd(device_id, "applications/get-state", dab_check_body)
+            if dab_response and "state" in dab_response:
+                actual_state = dab_response["state"]
+                if actual_state == "FOREGROUND":
+                    return True, f"\ncontent/open post-check: application {app_id} State, Expected: FOREGROUND, Actual: {actual_state}\n"
+                if attempt == 0:
+                    sleep(1)
+            else:
+                err = self.dab_tester.dab_client.last_error_code()
+                if err in (404, 501):
+                    return True, (
+                        f"\ncontent/open post-check note: applications/get-state returned {err} for appId '{app_id}'; "
+                        f"skipping foreground state assertion.\n"
+                    )
+                if attempt == 0:
+                    sleep(1)
+
+        return False, f"\ncontent/open post-check FAILED: application {app_id} State, Expected: FOREGROUND, Actual: {actual_state}\n"
 
     def __check_application_state(self, device_id, dab_request_body, expected_state = 'FOREGROUND'):
         dab_check_topic = "applications/get-state"
