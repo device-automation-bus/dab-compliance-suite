@@ -607,6 +607,26 @@ class DabTester:
                     return test_result
                 log(test_result, prechecker_log)
 
+            if not is_negative and dab_request_topic == "content/open":
+                entry, vc, content_log = self.dab_checker.resolve_content_open_entry(device_id)
+                if content_log:
+                    log(test_result, content_log)
+                if entry is not None:
+                    dab_request_body = json.dumps({"entryId": entry["entryId"]})
+                    test_result.request = dab_request_body
+                elif vc == ValidateCode.UNSUPPORT:
+                    test_result.test_result = "OPTIONAL_FAILED"
+                    log(test_result, "\033[1;33m[ OPTIONAL_FAILED - Content discovery unavailable to resolve live entryId ]\033[0m")
+                    total_ms = int((time.time() - section_wall_start) * 1000)
+                    self.logger.test_end(outcome=test_result.test_result, duration_ms=total_ms)
+                    return test_result
+                else:
+                    test_result.test_result = "SKIPPED"
+                    log(test_result, "\033[1;34m[ SKIPPED - No available content entries returned to open ]\033[0m")
+                    total_ms = int((time.time() - section_wall_start) * 1000)
+                    self.logger.test_end(outcome=test_result.test_result, duration_ms=total_ms)
+                    return test_result
+
             start = datetime.datetime.now()
 
             try:
@@ -619,7 +639,12 @@ class DabTester:
                     status_code = self.dab_client.last_error_code()
                     test_result.response = resp_text
                     # Topics whose responses are big/noisy (don’t store full response in JSON)
-                    HEAVY_TOPICS = {"system/logs/stop-collection", "output/image"}
+                    HEAVY_TOPICS = {
+                        "system/logs/stop-collection",
+                        "output/image",
+                        "content/search",
+                        "content/recommendations",
+                    }
                     if dab_request_topic in HEAVY_TOPICS:
                         outcome = "SUCCESS" if status_code == 200 else f"ERROR {status_code}"
                         log(test_result, f"[INFO] Response summary for '{dab_request_topic}': HTTP {status_code} ({outcome})")
@@ -715,7 +740,12 @@ class DabTester:
             except Exception as e:
                 test_result.test_result = "SKIPPED"
                 log(test_result, f"\033[1;34m[ SKIPPED - Internal Error ]\033[0m {str(e)}")
-            if dab_request_topic not in {"system/logs/stop-collection", "output/image"} and resp_text:
+            if dab_request_topic not in {
+                "system/logs/stop-collection",
+                "output/image",
+                "content/search",
+                "content/recommendations",
+            } and resp_text:
                 try:
                     text = str(resp_text)  # no trimming
 
