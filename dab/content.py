@@ -26,7 +26,7 @@ def _validate_poster_png(poster):
     if not poster.startswith(PNG_DATA_URL_PREFIX):
         prefix = poster.split(",", 1)[0] if "," in poster else poster[:40]
         return False, f"poster must start with '{PNG_DATA_URL_PREFIX}', got '{prefix}'"
-    b64_data = poster[len(PNG_DATA_URL_PREFIX):].strip()
+    b64_data = "".join(poster[len(PNG_DATA_URL_PREFIX):].split())
     if not b64_data:
         return False, "poster base64 payload is empty"
     try:
