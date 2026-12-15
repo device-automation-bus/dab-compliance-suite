@@ -1,7 +1,7 @@
 import base64
+import json
 from time import sleep
-from dab_tester import YesNoQuestion, Default_Validations, log
-import jsons
+from dab_tester import Default_Validations, log
 from schema import dab_response_validator
 from util.enforcement_manager import EnforcementManager
 
@@ -18,6 +18,17 @@ VALID_CONTENT_CATEGORIES = {
 
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 PNG_DATA_URL_PREFIX = "data:image/png;base64,"
+
+
+def _format_schema_error(error):
+    path_parts = getattr(error, "absolute_path", None)
+    path = ".".join(str(p) for p in path_parts) if path_parts else ""
+    msg = getattr(error, "message", None)
+    if not isinstance(msg, str) or not msg:
+        msg = str(error)
+    if len(msg) > 300:
+        msg = msg[:300] + "... (truncated)"
+    return f"{path}: {msg}" if path else msg
 
 
 def _validate_poster_png(poster):
@@ -82,7 +93,10 @@ def _validate_and_cache_entries(test_result, response, topic_name):
             errors.append(f"entries[{idx}] ({title!r}): categories must be a list")
             entry_ok = False
         else:
-            invalid_cats = [c for c in categories if c not in VALID_CONTENT_CATEGORIES]
+            invalid_cats = [
+                c for c in categories
+                if not isinstance(c, str) or c not in VALID_CONTENT_CATEGORIES
+            ]
             if invalid_cats:
                 errors.append(
                     f"entries[{idx}] ({title!r}): invalid ContentCategory value(s) {invalid_cats}"
@@ -131,10 +145,11 @@ def open(test_result, durationInMs=0, expectedLatencyMs=0):
     try:
         dab_response_validator.validate_content_open_response_schema(test_result.response)
     except Exception as error:
-        print("Schema error:", error)
-        log(test_result, f"content/open FAILED — Schema validation error: {error}")
+        err_summary = _format_schema_error(error)
+        print("Schema error:", err_summary)
+        log(test_result, f"content/open FAILED — Schema validation error: {err_summary}")
         return False
-    response = jsons.loads(test_result.response)
+    response = json.loads(test_result.response)
     if response['status'] != 200:
         return False
     sleep(0.1)
@@ -145,10 +160,11 @@ def search(test_result, durationInMs=0, expectedLatencyMs=0):
     try:
         dab_response_validator.validate_content_search_response_schema(test_result.response)
     except Exception as error:
-        print("Schema error:", error)
-        log(test_result, f"content/search FAILED — Schema validation error: {error}")
+        err_summary = _format_schema_error(error)
+        print("Schema error:", err_summary)
+        log(test_result, f"content/search FAILED — Schema validation error: {err_summary}")
         return False
-    response = jsons.loads(test_result.response)
+    response = json.loads(test_result.response)
     if response['status'] != 200:
         return False
     entries_ok = _validate_and_cache_entries(test_result, response, "content/search")
@@ -161,10 +177,11 @@ def recommendations(test_result, durationInMs=0, expectedLatencyMs=0):
     try:
         dab_response_validator.validate_content_recommendations_response_schema(test_result.response)
     except Exception as error:
-        print("Schema error:", error)
-        log(test_result, f"content/recommendations FAILED — Schema validation error: {error}")
+        err_summary = _format_schema_error(error)
+        print("Schema error:", err_summary)
+        log(test_result, f"content/recommendations FAILED — Schema validation error: {err_summary}")
         return False
-    response = jsons.loads(test_result.response)
+    response = json.loads(test_result.response)
     if response['status'] != 200:
         return False
     entries_ok = _validate_and_cache_entries(test_result, response, "content/recommendations")

@@ -26,6 +26,13 @@ class PreflightTermination(Exception):
     pass
 
 class DabTester:
+    HEAVY_TOPICS = frozenset({
+        "system/logs/stop-collection",
+        "output/image",
+        "content/search",
+        "content/recommendations",
+    })
+
     def __init__(self, broker, override_dab_version=None):
         self.dab_client = DabClient()
         self.dab_client.connect(broker, 1883)
@@ -558,12 +565,6 @@ class DabTester:
         test_result = None
         resp_text = ""
         status_code = None
-        HEAVY_TOPICS = {
-            "system/logs/stop-collection",
-            "output/image",
-            "content/search",
-            "content/recommendations",
-        }
 
         # NEW: make sure we always try to return to Home after this test finishes
         try:
@@ -649,7 +650,7 @@ class DabTester:
                     resp_text = self.dab_client.response() or ""
                     status_code = self.dab_client.last_error_code()
                     test_result.response = resp_text
-                    if dab_request_topic in HEAVY_TOPICS:
+                    if dab_request_topic in self.HEAVY_TOPICS:
                         outcome = "SUCCESS" if status_code == 200 else f"ERROR {status_code}"
                         log(test_result, f"[INFO] Response summary for '{dab_request_topic}': HTTP {status_code} ({outcome})")
 
@@ -741,7 +742,7 @@ class DabTester:
             except Exception as e:
                 test_result.test_result = "SKIPPED"
                 log(test_result, f"\033[1;34m[ SKIPPED - Internal Error ]\033[0m {str(e)}")
-            if dab_request_topic not in HEAVY_TOPICS and resp_text:
+            if dab_request_topic not in self.HEAVY_TOPICS and resp_text:
                 try:
                     text = str(resp_text)  # no trimming
 
@@ -815,7 +816,7 @@ class DabTester:
             return test_result
 
         finally:
-            if test_result is not None and dab_request_topic in HEAVY_TOPICS and resp_text:
+            if test_result is not None and dab_request_topic in self.HEAVY_TOPICS and resp_text:
                 outcome = "SUCCESS" if status_code == 200 else f"ERROR {status_code}"
                 test_result.response = json.dumps({
                     "status": status_code,
@@ -1105,11 +1106,9 @@ class DabTester:
                 self.logger.warn(f"An invalid result object was skipped in the JSON writer: {r}")
 
             # --- Summarize heavy topics (no artifact saving here) ---
-            HEAVY_TOPICS = {"system/logs/stop-collection", "output/image"}
-
             for r in valid_results:
                 topic = getattr(r, "operation", "") or getattr(r, "topic", "")
-                if topic not in HEAVY_TOPICS:
+                if topic not in self.HEAVY_TOPICS:
                     continue
 
                 # Parse response to dict (best-effort) for status summarization

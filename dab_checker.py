@@ -825,6 +825,11 @@ class DabChecker:
                         selected = item
                         break
         if selected is None:
+            for item in entries:
+                if (item.get("appId") or "").strip():
+                    selected = item
+                    break
+        if selected is None:
             selected = entries[0]
 
         self._last_opened_content_entry = selected
