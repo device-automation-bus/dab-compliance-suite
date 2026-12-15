@@ -744,6 +744,11 @@ class DabChecker:
                 request_body = json.loads(dab_request_body)
                 appId = request_body['appId']
                 self.__execute_cmd(device_id, 'app-telemetry/stop', json.dumps({"appId": appId}, indent = 4))
+            case 'content/open':
+                self._last_opened_content_entry = None
+
+    def clear_opened_content_entry(self):
+        self._last_opened_content_entry = None
 
     def resolve_content_open_entry(self, device_id):
         """
@@ -872,6 +877,14 @@ class DabChecker:
         entry = self._last_opened_content_entry
         self._last_opened_content_entry = None
         if not isinstance(entry, dict):
+            return True, ""
+        # Guard against stale entry state on mismatched/negative requests.
+        try:
+            req_obj = json.loads(dab_request_body) if isinstance(dab_request_body, str) else (dab_request_body or {})
+            req_eid = (req_obj.get("entryId") or "").strip() if isinstance(req_obj, dict) else ""
+        except Exception:
+            req_eid = ""
+        if req_eid != (entry.get("entryId") or "").strip():
             return True, ""
         app_id = (entry.get("appId") or "").strip()
         if not app_id:

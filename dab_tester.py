@@ -556,6 +556,14 @@ class DabTester:
         restore_request = None
         state_change_attempted = False
         test_result = None
+        resp_text = ""
+        status_code = None
+        HEAVY_TOPICS = {
+            "system/logs/stop-collection",
+            "output/image",
+            "content/search",
+            "content/recommendations",
+        }
 
         # NEW: make sure we always try to return to Home after this test finishes
         try:
@@ -607,6 +615,9 @@ class DabTester:
                     return test_result
                 log(test_result, prechecker_log)
 
+            if dab_request_topic == "content/open" and is_negative:
+                self.dab_checker.clear_opened_content_entry()
+
             if not is_negative and dab_request_topic == "content/open":
                 entry, vc, content_log = self.dab_checker.resolve_content_open_entry(device_id)
                 if content_log:
@@ -638,19 +649,9 @@ class DabTester:
                     resp_text = self.dab_client.response() or ""
                     status_code = self.dab_client.last_error_code()
                     test_result.response = resp_text
-                    # Topics whose responses are big/noisy (don’t store full response in JSON)
-                    HEAVY_TOPICS = {
-                        "system/logs/stop-collection",
-                        "output/image",
-                        "content/search",
-                        "content/recommendations",
-                    }
                     if dab_request_topic in HEAVY_TOPICS:
                         outcome = "SUCCESS" if status_code == 200 else f"ERROR {status_code}"
                         log(test_result, f"[INFO] Response summary for '{dab_request_topic}': HTTP {status_code} ({outcome})")
-                    else:
-                        # For normal topics, keep existing behavior
-                        test_result.response = resp_text
 
                 except Exception as e:
                     test_result.test_result = "SKIPPED"
@@ -740,12 +741,7 @@ class DabTester:
             except Exception as e:
                 test_result.test_result = "SKIPPED"
                 log(test_result, f"\033[1;34m[ SKIPPED - Internal Error ]\033[0m {str(e)}")
-            if dab_request_topic not in {
-                "system/logs/stop-collection",
-                "output/image",
-                "content/search",
-                "content/recommendations",
-            } and resp_text:
+            if dab_request_topic not in HEAVY_TOPICS and resp_text:
                 try:
                     text = str(resp_text)  # no trimming
 
@@ -819,6 +815,14 @@ class DabTester:
             return test_result
 
         finally:
+            if test_result is not None and dab_request_topic in HEAVY_TOPICS and resp_text:
+                outcome = "SUCCESS" if status_code == 200 else f"ERROR {status_code}"
+                test_result.response = json.dumps({
+                    "status": status_code,
+                    "summary": f"Response omitted for heavy topic '{dab_request_topic}' (HTTP {status_code} {outcome})",
+                })
+            if dab_request_topic == "content/open":
+                self.dab_checker.clear_opened_content_entry()
             if test_result is not None and state_change_attempted:
                 self._restore_request(device_id, restore_request, test_result)
             if dab_request_topic == "applications/install":

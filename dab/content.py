@@ -60,14 +60,15 @@ def _validate_and_cache_entries(test_result, response, topic_name):
         poster = entry.get("poster")
 
         entry_ok = True
-        if not isinstance(eid, str) or not eid.strip():
+        normalized_eid = eid.strip() if isinstance(eid, str) else ""
+        if not normalized_eid:
             errors.append(f"entries[{idx}]: entryId must be a non-empty string")
             entry_ok = False
-        elif eid in seen_ids:
-            errors.append(f"entries[{idx}]: duplicate entryId '{eid}'")
+        elif normalized_eid in seen_ids:
+            errors.append(f"entries[{idx}]: duplicate entryId '{normalized_eid}'")
             entry_ok = False
         else:
-            seen_ids.add(eid)
+            seen_ids.add(normalized_eid)
 
         if not isinstance(title, str) or not title.strip():
             errors.append(f"entries[{idx}]: title must be a non-empty string")
@@ -77,8 +78,8 @@ def _validate_and_cache_entries(test_result, response, topic_name):
             errors.append(f"entries[{idx}]: appId must be a non-empty string")
             entry_ok = False
 
-        if not isinstance(categories, list) or len(categories) == 0:
-            errors.append(f"entries[{idx}] ({title!r}): categories must be a non-empty list")
+        if not isinstance(categories, list):
+            errors.append(f"entries[{idx}] ({title!r}): categories must be a list")
             entry_ok = False
         else:
             invalid_cats = [c for c in categories if c not in VALID_CONTENT_CATEGORIES]
@@ -93,12 +94,12 @@ def _validate_and_cache_entries(test_result, response, topic_name):
             errors.append(f"entries[{idx}] ({title!r}): {png_err}")
             entry_ok = False
 
-        if isinstance(eid, str) and eid.strip():
+        if entry_ok:
             valid_entries.append({
-                "entryId": eid.strip(),
-                "appId": app_id.strip() if isinstance(app_id, str) else "",
-                "title": title.strip() if isinstance(title, str) else "",
-                "categories": categories if isinstance(categories, list) else [],
+                "entryId": normalized_eid,
+                "appId": app_id.strip(),
+                "title": title.strip(),
+                "categories": categories,
             })
 
     if valid_entries:
