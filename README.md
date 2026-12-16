@@ -2,6 +2,8 @@
 
 This project contains tools and tests for end-to-end validation of Device Automation Bus (DAB) 2.0 and 2.1 Partner implementations.
 
+> **Requirements Language:** Normative keywords (`MUST`, `MUST NOT`, `REQUIRED`, `SHOULD`, `SHOULD NOT`, `MAY`, `OPTIONAL`) follow [RFC 2119](https://datatracker.ietf.org/doc/html/rfc2119) / [RFC 8174](https://datatracker.ietf.org/doc/html/rfc8174). `MUST` denotes a mandatory requirement; `SHOULD` denotes a recommendation and never means `MUST`.
+
 ## Follow these steps to prepare and run the test suite: ##
 
 ## Download the Test Suite ##
@@ -125,7 +127,7 @@ For local `applications/install` flows, the suite opens a temporary FastAPI brid
   ### 1. Spec conformance Test Suite ###
 
   Spec Conformance test checks if all DAB topics are available and the latency of each request is within expectations. 
-  This test doesn't check for functionality or endurance. It should be the first test suite to run if you are checking your basic implementation against DAB.
+  This test doesn't check for functionality or endurance. It is intended as the first test suite to run when checking your basic implementation against DAB.
 
   The following is command to run Spec conformance Test Suite:
   ```
@@ -309,7 +311,7 @@ How to Handle in Tests
   
   - NOTE:
     All core DAB operations are mandatory and are expected to be implemented consistently.  
-    These operations should not result in "optional failed" or "failed" outcomes they are required to pass in order to demonstrate full compliance with the DAB specification.
+    These operations MUST NOT result in "optional failed" or "failed" outcomes; they are REQUIRED to pass in order to demonstrate full compliance with the DAB specification.
     
     - ABOUT 501 ERROR:
         According to the DAB specification, a 501 status code indicates that the DAB Bridge  
@@ -326,17 +328,17 @@ How to Handle in Tests
         This ensures consistency between user-facing functionality and automated control.  
         The only acceptable case for omission is when the feature itself is not implemented  
         on the platform at all. Otherwise, missing support in DAB is treated as a compliance gap  
-        and should be addressed.
+        and MUST be addressed.
 
 SKIPPED: 
 
   - The test could not complete because of an internal issue or unexpected condition.  
   - Example: error code 500 (Internal Error), pre-checks failing, or the DAB Bridge not responding.  
-  - A skipped test does not count as a valid pass. It should be re-run after addressing the underlying issue.  
+  - A skipped test does not count as a valid pass. It MUST be re-run after addressing the underlying issue.  
 
   Why it is important:
   
     - Every skipped test represents a gap in validation.  
-    - For compliance, skipped tests should eventually be re-run and pass.  
+    - For compliance, skipped tests MUST eventually be re-run and pass.  
     - Skipped is only a temporary state to avoid marking the test as failed when the problem was not caused by the DAB operation itself.  
-    - In certification or release runs, SKIPPED should be treated the same as FAILED until the test passes successfully.
+    - In certification or release runs, SKIPPED MUST be treated the same as FAILED until the test passes successfully.
