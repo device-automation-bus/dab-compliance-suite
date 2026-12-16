@@ -34,5 +34,6 @@
   "system/logs/start-collection",
   "system/logs/stop-collection",
   "system/power-mode/get",
-  "system/power-mode/set"
+  "system/power-mode/set",
+  "system/network-reset"
 ]
