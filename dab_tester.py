@@ -97,6 +97,13 @@ def parse_test_case(test_case, valid_dab_topics):
         return fail(f"Unexpected error: {str(e)}")
 
 class DabTester:
+    HEAVY_TOPICS = frozenset({
+        "system/logs/stop-collection",
+        "output/image",
+        "content/search",
+        "content/recommendations",
+    })
+
     def __init__(self, broker, override_dab_version=None):
         self.dab_client = DabClient()
         self.dab_client.connect(broker, 1883)
@@ -621,6 +628,8 @@ class DabTester:
         restore_request = None
         state_change_attempted = False
         test_result = None
+        resp_text = ""
+        status_code = None
 
         # NEW: make sure we always try to return to Home after this test finishes
         try:
@@ -672,6 +681,29 @@ class DabTester:
                     return test_result
                 log(test_result, prechecker_log)
 
+            if dab_request_topic == "content/open" and is_negative:
+                self.dab_checker.clear_opened_content_entry()
+
+            if not is_negative and dab_request_topic == "content/open":
+                entry, vc, content_log = self.dab_checker.resolve_content_open_entry(device_id)
+                if content_log:
+                    log(test_result, content_log)
+                if entry is not None:
+                    dab_request_body = json.dumps({"entryId": entry["entryId"]})
+                    test_result.request = dab_request_body
+                elif vc == ValidateCode.UNSUPPORT:
+                    test_result.test_result = "OPTIONAL_FAILED"
+                    log(test_result, "\033[1;33m[ OPTIONAL_FAILED - Content discovery unavailable to resolve live entryId ]\033[0m")
+                    total_ms = int((time.time() - section_wall_start) * 1000)
+                    self.logger.test_end(outcome=test_result.test_result, duration_ms=total_ms)
+                    return test_result
+                else:
+                    test_result.test_result = "SKIPPED"
+                    log(test_result, "\033[1;34m[ SKIPPED - No available content entries returned to open ]\033[0m")
+                    total_ms = int((time.time() - section_wall_start) * 1000)
+                    self.logger.test_end(outcome=test_result.test_result, duration_ms=total_ms)
+                    return test_result
+
             start = datetime.datetime.now()
 
             try:
@@ -683,14 +715,9 @@ class DabTester:
                     resp_text = self.dab_client.response() or ""
                     status_code = self.dab_client.last_error_code()
                     test_result.response = resp_text
-                    # Topics whose responses are big/noisy (don’t store full response in JSON)
-                    HEAVY_TOPICS = {"system/logs/stop-collection", "output/image"}
-                    if dab_request_topic in HEAVY_TOPICS:
+                    if dab_request_topic in self.HEAVY_TOPICS:
                         outcome = "SUCCESS" if status_code == 200 else f"ERROR {status_code}"
                         log(test_result, f"[INFO] Response summary for '{dab_request_topic}': HTTP {status_code} ({outcome})")
-                    else:
-                        # For normal topics, keep existing behavior
-                        test_result.response = resp_text
 
                 except Exception as e:
                     test_result.test_result = "SKIPPED"
@@ -771,7 +798,7 @@ class DabTester:
             except Exception as e:
                 test_result.test_result = "SKIPPED"
                 log(test_result, f"\033[1;34m[ SKIPPED - Internal Error ]\033[0m {str(e)}")
-            if dab_request_topic not in {"system/logs/stop-collection", "output/image"} and resp_text:
+            if dab_request_topic not in self.HEAVY_TOPICS and resp_text:
                 try:
                     text = str(resp_text)  # no trimming
 
@@ -845,6 +872,14 @@ class DabTester:
             return test_result
 
         finally:
+            if test_result is not None and dab_request_topic in self.HEAVY_TOPICS and resp_text:
+                outcome = "SUCCESS" if status_code == 200 else f"ERROR {status_code}"
+                test_result.response = json.dumps({
+                    "status": status_code,
+                    "summary": f"Response omitted for heavy topic '{dab_request_topic}' (HTTP {status_code} {outcome})",
+                })
+            if dab_request_topic == "content/open":
+                self.dab_checker.clear_opened_content_entry()
             if test_result is not None and state_change_attempted:
                 self._restore_request(device_id, restore_request, test_result)
             if dab_request_topic == "applications/install":
@@ -1134,70 +1169,71 @@ class DabTester:
             except Exception:
                 self.logger.warn(f"An invalid result object was skipped in the JSON writer: {r}")
 
-            # --- Summarize heavy topics (no artifact saving here) ---
-            HEAVY_TOPICS = {"system/logs/stop-collection", "output/image"}
+        # --- Summarize heavy topics (no artifact saving here) ---
+        for r in valid_results:
+            topic = getattr(r, "operation", "") or getattr(r, "topic", "")
+            if topic not in self.HEAVY_TOPICS:
+                continue
 
-            for r in valid_results:
-                topic = getattr(r, "operation", "") or getattr(r, "topic", "")
-                if topic not in HEAVY_TOPICS:
-                    continue
+            # Parse response to dict (best-effort) for status summarization
+            resp_raw = getattr(r, "response", None)
 
-                # Parse response to dict (best-effort) for status summarization
-                resp_raw = getattr(r, "response", None)
-
-                # NEW: if response is already a list, summarize by length and skip parsing
-                if isinstance(resp_raw, list):  # e.g., old runs that tokenized the body
-                    setattr(r, "response", f"Response summary for '{topic}': list with {len(resp_raw)} items")
-                else:
-                    if isinstance(resp_raw, dict):
-                        resp_obj = resp_raw
-                    elif isinstance(resp_raw, str) and resp_raw.strip():
-                        try:
-                            resp_obj = json.loads(resp_raw)
-                        except Exception:
-                            resp_obj = {}
-                    else:
+            # Skip if already summarized
+            if isinstance(resp_raw, str) and resp_raw.startswith("Response summary for "):
+                pass
+            # NEW: if response is already a list, summarize by length and skip parsing
+            elif isinstance(resp_raw, list):  # e.g., old runs that tokenized the body
+                setattr(r, "response", f"Response summary for '{topic}': list with {len(resp_raw)} items")
+            else:
+                if isinstance(resp_raw, dict):
+                    resp_obj = resp_raw
+                elif isinstance(resp_raw, str) and resp_raw.strip():
+                    try:
+                        resp_obj = json.loads(resp_raw)
+                    except Exception:
                         resp_obj = {}
+                else:
+                    resp_obj = {}
 
-                    # Build concise summary (no big payloads in results.json)
-                    status = resp_obj.get("status") if isinstance(resp_obj, dict) else None
-                    if isinstance(status, int):
-                        outcome = "SUCCESS" if status == 200 else f"ERROR {status}"
-                        summary = f"Response summary for '{topic}': HTTP {status} ({outcome})"
-                    else:
-                        summary = f"Response summary for '{topic}': stored artifact; see logs."
-                    setattr(r, "response", summary)
-                # Ensure a logs list exists; reference any path that the step saved
-                try:
-                    if not hasattr(r, "logs") or r.logs is None:
-                        setattr(r, "logs", [])
-                    saved_path = getattr(r, "saved_image_path", None)
-                    if topic == "output/image" and saved_path:
-                        r.logs.append(f"[INFO] Screenshot (from step): {saved_path}")
-                except Exception:
-                    pass
-                # NEW: scrub any previously-added response lines from logs for heavy topics
-                # (keeps only non-response lines, like the screenshot info above)
-                try:
-                    if hasattr(r, "logs") and isinstance(r.logs, list):
-                        cleaned = []
-                        for ln in r.logs:
-                            # keep non-strings (dict/list), and non-response info lines
-                            if not isinstance(ln, str):
-                                cleaned.append(ln); continue
-                            s = ln.lstrip()
-                            # Remove only raw response previews (JSON-ish), not our structured log tags like [TEST]/[INFO]/[PASS].
-                            if s.startswith("{") or s.startswith("status:") or s.startswith("[RESPONSE"):
-                                continue
-                            if s.startswith("item[") or s.startswith("items["):
-                                continue
-                            # Only drop JSON-like arrays, not log tags.
-                            if s.startswith("[{") or s.startswith('["') or (len(s) > 1 and s[0] == "[" and s[1].isdigit()):
-                                continue
-                            cleaned.append(ln)
-                        r.logs = cleaned
-                except Exception:
-                    pass
+                # Build concise summary (no big payloads in results.json)
+                status = resp_obj.get("status") if isinstance(resp_obj, dict) else None
+                if isinstance(status, int):
+                    outcome = "SUCCESS" if status == 200 else f"ERROR {status}"
+                    summary = f"Response summary for '{topic}': HTTP {status} ({outcome})"
+                else:
+                    summary = f"Response summary for '{topic}': stored artifact; see logs."
+                setattr(r, "response", summary)
+            # Ensure a logs list exists; reference any path that the step saved
+            try:
+                if not hasattr(r, "logs") or r.logs is None:
+                    setattr(r, "logs", [])
+                saved_path = getattr(r, "saved_image_path", None)
+                if topic == "output/image" and saved_path:
+                    r.logs.append(f"[INFO] Screenshot (from step): {saved_path}")
+            except Exception:
+                pass
+            # NEW: scrub any previously-added response lines from logs for heavy topics
+            # (keeps only non-response lines, like the screenshot info above)
+            try:
+                if hasattr(r, "logs") and isinstance(r.logs, list):
+                    cleaned = []
+                    for ln in r.logs:
+                        # keep non-strings (dict/list), and non-response info lines
+                        if not isinstance(ln, str):
+                            cleaned.append(ln); continue
+                        s = ln.lstrip()
+                        # Remove only raw response previews (JSON-ish), not our structured log tags like [TEST]/[INFO]/[PASS].
+                        if s.startswith("{") or s.startswith("status:") or s.startswith("[RESPONSE"):
+                            continue
+                        if s.startswith("item[") or s.startswith("items["):
+                            continue
+                        # Only drop JSON-like arrays, not log tags.
+                        if s.startswith("[{") or s.startswith('["') or (len(s) > 1 and s[0] == "[" and s[1].isdigit()):
+                            continue
+                        cleaned.append(ln)
+                    r.logs = cleaned
+            except Exception:
+                pass
 
         # -------------------------------------------------------------------------------
 

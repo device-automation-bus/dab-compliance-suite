@@ -48,6 +48,7 @@ class EnforcementManager:
         self.supported_settings = None
         self.has_checked_settings = False
         self.supported_applications = set()
+        self.available_content_entries = []
 
     def add_supported_operation(self, operation):
         self.supported_operations.add(operation)
@@ -153,6 +154,39 @@ class EnforcementManager:
 
     def is_application_supported(self, application):
         return not self.supported_applications or application in self.supported_applications
+
+    def add_available_content_entries(self, entries):
+        if not isinstance(entries, list):
+            return
+        seen = {
+            e.get("entryId").strip()
+            for e in self.available_content_entries
+            if isinstance(e, dict) and isinstance(e.get("entryId"), str) and e.get("entryId").strip()
+        }
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            eid = entry.get("entryId")
+            if not isinstance(eid, str):
+                continue
+            normalized_eid = eid.strip()
+            if normalized_eid and normalized_eid not in seen:
+                seen.add(normalized_eid)
+                app_id = entry.get("appId")
+                title = entry.get("title")
+                categories = entry.get("categories")
+                self.available_content_entries.append({
+                    "entryId": normalized_eid,
+                    "appId": app_id.strip() if isinstance(app_id, str) else "",
+                    "title": title.strip() if isinstance(title, str) else "",
+                    "categories": categories if isinstance(categories, list) else [],
+                })
+
+    def get_available_content_entries(self):
+        return list(self.available_content_entries)
+
+    def clear_available_content_entries(self):
+        self.available_content_entries = []
 
     def verify_logs_chunk(self, tester, logs):
         previous_remainingChunks = -1
