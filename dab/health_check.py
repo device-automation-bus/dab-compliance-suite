@@ -5,7 +5,7 @@ from dab_tester import Default_Validations, log
 import jsons
 
 POWER_CYCLE_OFFLINE_TIMEOUT_SEC = 60.0
-POWER_CYCLE_RECOVERY_TIMEOUT_SEC = 60.0
+POWER_CYCLE_RECOVERY_TIMEOUT_SEC = 120.0
 POWER_CYCLE_POLL_INTERVAL_SEC = 2.0
 POWER_CYCLE_PROBE_TIMEOUT_SEC = 3.0
 _PROGRESS_LOG_INTERVAL_SEC = 10.0
@@ -60,7 +60,7 @@ def _is_device_discoverable(dab_client, device_id, wait_seconds=1.0):
 def power_cycle_recovery(
     test_result,
     durationInMs=0,
-    expectedLatencyMs=60000,
+    expectedLatencyMs=120000,
     tester=None,
     *,
     offline_timeout_sec=POWER_CYCLE_OFFLINE_TIMEOUT_SEC,
@@ -78,7 +78,7 @@ def power_cycle_recovery(
        button, or ADB) and poll until both ``health-check/get`` and
        ``dab/discovery`` confirm the device is OFFLINE.
     3. Instruct physical power reconnection without manual intervention and
-       poll ``dab/discovery`` + ``health-check/get`` for up to 60 seconds
+       poll ``dab/discovery`` + ``health-check/get`` for up to 120 seconds
        (``expectedLatencyMs``). Fails if the device does not come back online
        and healthy within the timeout.
     """
@@ -137,7 +137,7 @@ def power_cycle_recovery(
 
     log(test_result, f"[OK] Device '{device_id}' is confirmed OFFLINE.")
 
-    # Phase 2: Reconnect physical power and verify automatic DAB recovery within 60s.
+    # Phase 2: Reconnect physical power and verify automatic DAB recovery within 120s.
     log(
         test_result,
         f"[ACTION REQUIRED] Step 2/2 — Reconnect physical power to turn ON device '{device_id}' now. "

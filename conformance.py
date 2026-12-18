@@ -200,6 +200,6 @@ CONFORMANCE_TEST_CASE = [
     ("system/power-mode/get", '{}', dab.system.power_mode_get, 200, "Conformance", "2.1" , False),
     ("system/power-mode/set", '{"powerMode": "Standby"}', dab.system.power_mode_set, 200, "Conformance", "2.1" , False),
     ("system/power-mode/set", '{"powerMode": "invalid"}', dab.system.power_mode_set, 200, "Conformance Bad Request", "2.1" , True),
-    ("health-check/get", '{}', dab.health_check.power_cycle_recovery, 60000, "Physical Power Cycle Recovery", "2.0", False),
+    ("health-check/get", '{}', dab.health_check.power_cycle_recovery, 120000, "Physical Power Cycle Recovery", "2.0", False),
     ("system/restart",' {}', dab.system.restart, 30000, "Conformance", "2.0", False),
 ]

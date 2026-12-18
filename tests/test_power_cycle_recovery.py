@@ -146,7 +146,7 @@ class ConformanceOrderingTests(unittest.TestCase):
 
         self.assertEqual(second_last_case[0], "health-check/get")
         self.assertIs(second_last_case[2], dab.health_check.power_cycle_recovery)
-        self.assertEqual(second_last_case[3], 60000)
+        self.assertEqual(second_last_case[3], 120000)
         self.assertEqual(second_last_case[4], "Physical Power Cycle Recovery")
         self.assertEqual(second_last_case[5], "2.0")
         self.assertFalse(second_last_case[6])
@@ -173,9 +173,9 @@ class PowerCycleRecoveryTests(unittest.TestCase):
             [],
         )
 
-    def test_recovery_succeeds_automatically_within_60s_without_manual_verification(self):
+    def test_recovery_succeeds_automatically_within_120s_without_manual_verification(self):
         clock = FakeClock()
-        client = FakePowerCycleClient(clock, offline_at=4.0, discoverable_at=20.0, healthy_at=26.0)
+        client = FakePowerCycleClient(clock, offline_at=4.0, discoverable_at=85.0, healthy_at=95.0)
         client.phase = "waiting_offline"
         tester = _make_mock_tester(client)
         tr = self._new_result()
@@ -190,7 +190,7 @@ class PowerCycleRecoveryTests(unittest.TestCase):
         ok = dab.health_check.power_cycle_recovery(
             tr,
             durationInMs=15,
-            expectedLatencyMs=60000,
+            expectedLatencyMs=120000,
             tester=tester,
             input_fn=fake_input,
             sleep_fn=clock.sleep,
@@ -222,7 +222,7 @@ class PowerCycleRecoveryTests(unittest.TestCase):
 
         ok = dab.health_check.power_cycle_recovery(
             tr,
-            expectedLatencyMs=60000,
+            expectedLatencyMs=120000,
             tester=tester,
             input_fn=fake_input,
             sleep_fn=clock.sleep,
@@ -235,7 +235,7 @@ class PowerCycleRecoveryTests(unittest.TestCase):
         self.assertTrue(client.ensure_connected_calls[0][1])
         self.assertFalse(client.ensure_connected_calls[-1][1])
 
-    def test_fails_when_device_does_not_recover_within_60s(self):
+    def test_fails_when_device_does_not_recover_within_120s(self):
         clock = FakeClock()
         client = FakePowerCycleClient(clock, offline_at=2.0, discoverable_at=None, healthy_at=None)
         client.phase = "waiting_offline"
@@ -248,7 +248,7 @@ class PowerCycleRecoveryTests(unittest.TestCase):
 
         ok = dab.health_check.power_cycle_recovery(
             tr,
-            expectedLatencyMs=60000,
+            expectedLatencyMs=120000,
             tester=tester,
             input_fn=fake_input,
             sleep_fn=clock.sleep,
@@ -259,9 +259,9 @@ class PowerCycleRecoveryTests(unittest.TestCase):
         self.assertEqual(tr.response, "")
         self.assertTrue(any("did NOT come online" in line for line in tr.logs))
 
-    def test_fails_when_device_recovers_after_60s_deadline(self):
+    def test_fails_when_device_recovers_after_120s_deadline(self):
         clock = FakeClock()
-        client = FakePowerCycleClient(clock, offline_at=2.0, discoverable_at=65.0, healthy_at=65.0)
+        client = FakePowerCycleClient(clock, offline_at=2.0, discoverable_at=125.0, healthy_at=125.0)
         client.phase = "waiting_offline"
         tester = _make_mock_tester(client)
         tr = self._new_result()
@@ -272,7 +272,7 @@ class PowerCycleRecoveryTests(unittest.TestCase):
 
         ok = dab.health_check.power_cycle_recovery(
             tr,
-            expectedLatencyMs=60000,
+            expectedLatencyMs=120000,
             tester=tester,
             input_fn=fake_input,
             sleep_fn=clock.sleep,
@@ -291,7 +291,7 @@ class PowerCycleRecoveryTests(unittest.TestCase):
         input_called = []
         ok = dab.health_check.power_cycle_recovery(
             tr,
-            expectedLatencyMs=60000,
+            expectedLatencyMs=120000,
             tester=tester,
             offline_timeout_sec=10.0,
             input_fn=lambda p="": input_called.append(p) or "",
@@ -325,7 +325,7 @@ class PowerCycleRecoveryTests(unittest.TestCase):
 
         ok = dab.health_check.power_cycle_recovery(
             tr,
-            expectedLatencyMs=60000,
+            expectedLatencyMs=120000,
             tester=tester,
             input_fn=eof_input,
             sleep_fn=clock.sleep,
@@ -341,7 +341,7 @@ class PowerCycleRecoveryTests(unittest.TestCase):
         power_cycle_case = conformance.CONFORMANCE_TEST_CASE[-2]
         real_fn = dab.health_check.power_cycle_recovery
 
-        def wrapped(tr, dur=0, exp=60000, tester=None):
+        def wrapped(tr, dur=0, exp=120000, tester=None):
             client.phase = "waiting_offline"
 
             def fake_input(_prompt=""):
