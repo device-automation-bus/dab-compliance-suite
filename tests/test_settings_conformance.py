@@ -381,12 +381,15 @@ class SettingsResolverTests(unittest.TestCase):
         self.assertTrue(0 <= val <= 100)
         self.assertTrue(changed)
 
-        # identifierForAdvertising generates distinct UUID
+        # identifierForAdvertising is read-only/OS-managed (cannot be set via system/settings/set)
         orig_ifa = "38400000-8cf0-11bd-b23e-10b96e40000d"
-        val, changed, _ = select_alternative_value(smap, "identifierForAdvertising", current_value=orig_ifa, has_current=True)
-        self.assertIsInstance(val, str)
-        self.assertNotEqual(val, orig_ifa)
-        self.assertTrue(changed)
+        val, changed, note = select_alternative_value(smap, "identifierForAdvertising", current_value=orig_ifa, has_current=True)
+        self.assertIsNone(val)
+        self.assertFalse(changed)
+        self.assertIn("read-only", note)
+        inv_ifa, inv_note = select_invalid_value(smap, "identifierForAdvertising")
+        self.assertIsNone(inv_ifa)
+        self.assertIn("read-only", inv_note)
 
     def test_screensaver_timeout_discrete_and_legacy_invalid_values(self):
         smap = extract_settings_map(USER_TV_SETTINGS_LIST)
@@ -425,6 +428,7 @@ class ConformanceSuiteSettingsEndToEndTests(unittest.TestCase):
             (key, val), = body_obj.items()
             is_negative = tc[6]
             self.assertNotEqual(key, "screenSaverMinTimeout", "Deprecated read-only screenSaverMinTimeout must not be set.")
+            self.assertNotEqual(key, "identifierForAdvertising", "OS-managed read-only identifierForAdvertising must not be set.")
             if not is_negative:
                 self.assertEqual(
                     val,

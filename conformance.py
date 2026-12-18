@@ -72,8 +72,6 @@ CONFORMANCE_TEST_CASE = [
     ("system/settings/set", '{"personalizedAds": "invalid"}', dab.system.settings_set, 5000, "Set Personalized Ads Bad Request", "2.1", True),
     ("system/settings/set", dynamic_setting_body("highContrastText"), dab.system.settings_set, 5000, "Set High Contrast Text", "2.1", False),
     ("system/settings/set", '{"highContrastText": "invalid"}', dab.system.settings_set, 5000, "Set High Contrast Text Bad Request", "2.1", True),
-    ("system/settings/set", dynamic_setting_body("identifierForAdvertising"), dab.system.settings_set, 5000, "Set identifier For Advertising", "2.1", False),
-    ("system/settings/set", '{"identifierForAdvertising": true}', dab.system.settings_set, 5000, "Set identifier For Advertising Bad Request", "2.1", True),
     ("system/settings/set", dynamic_setting_body("brightness"), dab.system.settings_set, 5000, "Set brightness", "2.1", False),
     ("system/settings/set", dynamic_invalid_setting_body("brightness"), dab.system.settings_set, 5000, "Set brightness - Negative Test", "2.1", True),
     ("system/settings/set", '{"brightness": "invalid"}', dab.system.settings_set, 5000, "Set brightness Bad Request", "2.1", True),

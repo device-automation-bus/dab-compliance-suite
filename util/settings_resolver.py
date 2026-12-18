@@ -10,10 +10,12 @@ computing guaranteed-invalid values for negative conformance tests.
 
 import json
 import math
-import uuid
 
 DYNAMIC_ALTERNATIVE = "<dynamic>"
 DYNAMIC_INVALID = "<dynamic_invalid>"
+
+# Settings that are read-only / OS-managed in practice (cannot be set arbitrarily).
+READ_ONLY_SETTINGS = frozenset({"identifierForAdvertising", "screenSaverMinTimeout"})
 
 _META_KEYS = ("status", "statusText", "ts", "error")
 
@@ -208,17 +210,14 @@ def select_alternative_value(settings_map: dict, setting_key: str, current_value
         Tuple ``(selected_value, changed_from_current: bool, note: str)``.
         Returns ``(None, False, reason)`` if the setting is unsupported.
     """
+    if setting_key in READ_ONLY_SETTINGS:
+        return None, False, f"'{setting_key}' is read-only/OS-managed and cannot be set via system/settings/set."
+
     supported, reason = is_setting_descriptor_supported(settings_map, setting_key)
     if not supported:
         return None, False, reason
 
     desc, source_key = get_effective_setting_descriptor(settings_map, setting_key)
-
-    if setting_key == "identifierForAdvertising" and isinstance(desc, bool):
-        candidate = str(uuid.uuid4())
-        while has_current and values_equal(candidate, current_value):
-            candidate = str(uuid.uuid4())
-        return candidate, True, f"Generated alternative UUID '{candidate}' for '{setting_key}' (current={current_value!r})."
 
     if isinstance(desc, bool):
         if has_current and isinstance(current_value, bool):
@@ -279,6 +278,9 @@ def select_invalid_value(settings_map: dict, setting_key: str):
     Returns:
         Tuple ``(invalid_value, note: str)``, or ``(None, reason)`` if unsupported.
     """
+    if setting_key in READ_ONLY_SETTINGS:
+        return None, f"'{setting_key}' is read-only/OS-managed and cannot be set via system/settings/set."
+
     supported, reason = is_setting_descriptor_supported(settings_map, setting_key)
     if not supported:
         return None, reason
@@ -315,8 +317,6 @@ def select_invalid_value(settings_map: dict, setting_key: str):
         return "__dab_invalid_value__", f"Selected unsupported value '__dab_invalid_value__' for '{setting_key}'."
 
     if isinstance(desc, bool):
-        if setting_key == "identifierForAdvertising":
-            return True, f"Selected invalid boolean type for string setting '{setting_key}'."
         return "invalid", f"Selected invalid string type for boolean setting '{setting_key}'."
 
     return None, f"Cannot select invalid value for '{setting_key}'."
