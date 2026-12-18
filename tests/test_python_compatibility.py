@@ -10,15 +10,25 @@ MODULE_FILES = [
     REPO_ROOT / "main.py",
     REPO_ROOT / "dab_tester.py",
     REPO_ROOT / "dab_checker.py",
+    REPO_ROOT / "schema.py",
+    REPO_ROOT / "conformance.py",
+    REPO_ROOT / "dab" / "system.py",
     REPO_ROOT / "util" / "config_loader.py",
+    REPO_ROOT / "util" / "enforcement_manager.py",
     REPO_ROOT / "util" / "runtime_api_server.py",
+    REPO_ROOT / "util" / "settings_resolver.py",
 ]
 MODULE_IMPORTS = [
     "main",
     "dab_tester",
     "dab_checker",
+    "schema",
+    "conformance",
+    "dab.system",
     "util.config_loader",
+    "util.enforcement_manager",
     "util.runtime_api_server",
+    "util.settings_resolver",
 ]
 
 
