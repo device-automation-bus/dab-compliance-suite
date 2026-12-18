@@ -2,10 +2,18 @@ from dab_client import DabClient
 from schema import dab_response_validator
 from util.enforcement_manager import EnforcementManager
 from util.enforcement_manager import ValidateCode
+from util.settings_resolver import (
+    DYNAMIC_ALTERNATIVE,
+    DYNAMIC_INVALID,
+    extract_settings_map,
+    is_setting_descriptor_supported,
+    is_value_supported,
+    select_alternative_value,
+    select_invalid_value,
+    values_equal,
+)
 from time import sleep
 import json
-import re
-import types
 from logger import LOGGER  # <— use the shared singleton logger
 
 class DabChecker:
@@ -13,322 +21,145 @@ class DabChecker:
         self.dab_tester = dab_tester
         self.logger = LOGGER
 
-        # Keep track of the last payload actually sent for system/settings/set
-        self._last_effective_settings_payload = None
         # Keep track of the dynamically selected ContentEntry for content/open post-check
         self._last_opened_content_entry = None
 
-        # --- Patch dab_tester.execute_cmd to intercept real sends ---
-        original_execute_cmd = dab_tester.execute_cmd  # bound method
-
-        def _patched_execute_cmd(_self, device_id, dab_topic, dab_body):
-            # Intercept only system/settings/set
+    def __parse_single_setting_request(self, dab_request_body):
+        """Parse a single-key ``system/settings/set`` body into ``(key, value, err)``."""
+        if isinstance(dab_request_body, dict):
+            obj = dab_request_body
+        else:
+            raw = (dab_request_body or "").strip()
+            if not raw:
+                return None, None, "empty request body"
             try:
-                if dab_topic == "system/settings/set":
-                    adjusted = self.__maybe_adjust_settings_set_payload(dab_body)
-                    # Persist what we are *actually* sending so checker can validate against it
-                    self._last_effective_settings_payload = adjusted if isinstance(adjusted, str) else json.dumps(adjusted)
-                    return original_execute_cmd(device_id, dab_topic, adjusted)
-            except Exception as e:
-                self.logger.warn(f"[SET precheck] execute_cmd patch error: {e}")
-            # For all other topics, just forward
-            return original_execute_cmd(device_id, dab_topic, dab_body)
+                obj = json.loads(raw)
+            except Exception as err:
+                return None, None, str(err)
+        if not isinstance(obj, dict) or len(obj) != 1:
+            return None, None, "expected a single-key JSON object"
+        (key, value), = obj.items()
+        return key, value, None
 
-        # Bind the patched function as a method on this dab_tester instance
-        dab_tester.execute_cmd = types.MethodType(_patched_execute_cmd, dab_tester)
+    def __ensure_supported_settings(self, device_id):
+        """Return ``(settings_map, error_log)`` from cache or a fresh device fetch."""
+        em = EnforcementManager()
+        cached = em.get_supported_settings()
+        if em.check_supported_settings() and isinstance(cached, dict) and cached.get("status") == 200:
+            self.logger.info("Using cached system/settings/list data.")
+            return extract_settings_map(cached), ""
 
-    # -------------------------------------------------------------------------
-    # Minimal helpers to align positive system/settings/set payloads to supported
-    # values advertised by system/settings/list. Negative tests remain untouched.
-    # Also includes a tiny tolerant JSON fixer for one-key objects with bare strings.
-    # -------------------------------------------------------------------------
+        self.logger.info("Fetching system/settings/list from device...")
+        resp = self.__execute_cmd(device_id, "system/settings/list", "{}")
+        if not resp or not isinstance(resp, dict) or resp.get("status") != 200:
+            last = self.dab_tester.dab_client.last_error_code()
+            self.logger.warn(f"system/settings/list unavailable (error {last}).")
+            return None, f"\nsystem/settings/list unavailable (error {last}); cannot verify setting support.\n"
 
-    def __prefer_language(self, options):
-        try:
-            if "en-US" in options:
-                return "en-US"
-            for o in options:
-                if isinstance(o, str) and (o.startswith("en-") or o == "en"):
-                    return o
-            return options[0] if options else None
-        except Exception:
-            return None
+        em.set_supported_settings(resp)
+        settings_map = extract_settings_map(resp)
+        self.logger.info("Cached system/settings/list from device.")
+        return settings_map, ""
 
-    def __match_subset(self, req_d, opt_d):
-        if not isinstance(req_d, dict) or not isinstance(opt_d, dict):
-            return False
-        for k, v in req_d.items():
-            if opt_d.get(k) != v:
-                return False
-        return True
+    def resolve_settings_set_request(self, device_id, dab_request_body, is_negative=False):
+        """Resolve a ``system/settings/set`` request dynamically before execution.
 
-    def __builtin_default_for(self, key: str):
-        kl = (key or "").lower()
-        if kl == "language":
-            return "en-US"
-        if kl in ("highcontrasttext", "screensaver"):
-            return True
-        if kl in ("personalizedads",):
-            return False
-        if kl in ("brightness", "contrast"):
-            return 50
-        if kl in ("screensavertimeout", "screensavermintimeout"):
-            return 300
-        if kl in ("timezone", "timezone", "timeZone"):
-            return "UTC"
-        if kl == "outputresolution":
-            return {"width": 1920, "height": 1080, "frequency": 60}
-        return None
+        Consults ``system/settings/list`` for capability support and reads the
+        device's current value via ``system/settings/get`` once so that:
 
-    def __to_settings_map(self, supported):
-        try:
-            if isinstance(supported, str):
-                supported = json.loads(supported)
-        except Exception:
-            return {}
-        if not isinstance(supported, dict):
-            return {}
-        settings_map = supported.get("settings", supported)
-        if not isinstance(settings_map, dict):
-            return {}
-        # strip common meta
-        for meta in ("status", "statusText", "ts", "error"):
-            settings_map.pop(meta, None)
-        return settings_map
+        - Unsupported settings return ``ValidateCode.UNSUPPORT`` without mutating state.
+        - Positive tests select an alternative supported value different from the
+          current value (when more than one option exists) and return a restore
+          tuple to put back the original value after the test.
+        - Dynamic negative tests select an unlisted or out-of-range value from
+          the advertised descriptor while keeping static bad-request payloads intact.
 
-    def __select_supported_value(self, supported_settings, key, preferred=None):
+        Args:
+            device_id: Target DAB device identifier.
+            dab_request_body: JSON string or single-key dict request template.
+            is_negative: True when executing a negative/bad-request test case.
+
+        Returns:
+            Tuple ``(resolved_body_str, restore_request, ValidateCode, log_text)``.
         """
-        Returns (value, note). If unsupported/unknown → (None, reason).
-        """
-        settings_map = self.__to_settings_map(supported_settings)
-        if not settings_map:
-            return None, "No settings map (empty or malformed settings/list cache)."
-
-        if key not in settings_map:
-            sample = list(settings_map.keys())[:3]
-            return None, f"'{key}' not advertised in settings/list. Known keys (sample): {sample}"
-
-        desc = settings_map[key]
-
-        # Boolean capability flag
-        if isinstance(desc, bool):
-            if desc is False:
-                return None, f"'{key}' unsupported (capability=false in settings/list)."
-            if isinstance(preferred, bool):
-                return preferred, f"'{key}' supported; using preferred={preferred}."
-            return True, f"'{key}' supported; defaulting to True."
-
-        # Numeric range {"min": x, "max": y}
-        if isinstance(desc, dict) and {"min", "max"}.issubset(desc.keys()):
-            mn, mx = desc["min"], desc["max"]
-            if isinstance(preferred, (int, float)) and mn <= preferred <= mx:
-                return preferred, f"'{key}' in range [{mn}, {mx}]; using preferred."
-            mid = (mn + mx) // 2 if isinstance(mn, int) and isinstance(mx, int) else (float(mn) + float(mx)) / 2.0
-            return mid, f"'{key}' in range [{mn}, {mx}]; using midpoint={mid}."
-
-        # List of options
-        if isinstance(desc, list):
-            if not desc:
-                return None, f"'{key}' unsupported (no options advertised)."
-            if isinstance(desc[0], dict):
-                if isinstance(preferred, dict):
-                    for opt in desc:
-                        if self.__match_subset(preferred, opt):
-                            return opt, f"'{key}' matched preferred subset {preferred}."
-                return desc[0], f"'{key}' options available; using first={desc[0]}."
-            # list of primitives
-            if preferred is None and key.lower() == "language":
-                ch = self.__prefer_language([o for o in desc if isinstance(o, str)])
-                if ch is not None:
-                    return ch, f"'{key}' options; language heuristic selected {ch}."
-            if preferred in desc:
-                return preferred, f"'{key}' options include preferred={preferred}."
-            return desc[0], f"'{key}' options; preferred not found → using first={desc[0]}."
-
-        # Other object-like
-        if isinstance(desc, dict):
-            prev = list(desc.keys())[:6]
-            return None, f"'{key}' descriptor is object-like ({prev}); cannot auto-pick."
-
-        return None, f"'{key}' descriptor type {type(desc).__name__} not recognized."
-
-    def __coerce_single_kv_json(self, raw):
-        """
-        Tiny tolerant parser for a one-key JSON object where the value might be an
-        unquoted bare string (e.g., {"language": en-US1}). Returns a dict or None.
-        """
-        try:
-            s = (raw or "").strip()
-            if not s:
-                return None
-            # If it's already valid JSON and one-key, just use it.
-            try:
-                obj = json.loads(s)
-                if isinstance(obj, dict) and len(obj) == 1:
-                    return obj
-            except Exception:
-                pass
-
-            # Try to capture {"key": <value>}
-            m = re.match(r'^\{\s*"([^"]+)"\s*:\s*([^}]*)\}$', s)
-            if not m:
-                return None
-            key = m.group(1)
-            val = m.group(2).strip()
-            # Remove trailing comma if any
-            val = re.sub(r',\s*$', '', val)
-
-            # If already quoted (single or double), normalize to double
-            if val.startswith('"') and val.endswith('"'):
-                candidate = f'{{"{key}": {val}}}'
-                return json.loads(candidate)
-            if val.startswith("'") and val.endswith("'"):
-                candidate = f'{{"{key}": "{val[1:-1]}"}}'
-                return json.loads(candidate)
-
-            # If clearly a number / boolean / null / object / array → let JSON handle
-            if val.startswith(('{', '[')) or val in ('true', 'false', 'null') or re.match(r'^-?\d+(\.\d+)?$', val):
-                candidate = f'{{"{key}": {val}}}'
-                return json.loads(candidate)
-
-            # Otherwise treat as a bare string token → quote it
-            candidate = f'{{"{key}": "{val}"}}'
-            return json.loads(candidate)
-        except Exception:
-            return None
-
-    def __settings_set_payload(self, key, preferred=None, default=None):
-        """
-        Build a JSON string payload for system/settings/set (e.g., '{"language":"en-US"}').
-        If supported value cannot be derived, log and fall back to preferred → default → builtin default.
-        """
-        try:
-            sup = EnforcementManager().get_supported_settings()
-            val, note = self.__select_supported_value(sup, key, preferred)
-            if val is not None:
-                payload = json.dumps({key: val})
-                self.logger.result(f"[settings_set_payload] {note} → {payload}")
-                return payload
-
-            # Unsupported or cannot infer → carry a default
-            fallback = preferred if preferred is not None else (default if default is not None else self.__builtin_default_for(key))
-            if fallback is not None:
-                payload = json.dumps({key: fallback})
-                self.logger.result(f"[settings_set_payload] {note} → carrying default value {fallback}. "
-                                 f"This may be marked OPTIONAL_FAILED if not implemented on device.")
-                return payload
-
-            self.logger.result(f"[settings_set_payload] {note} → no default available; returning '{{}}'.")
-            return "{}"
-        except Exception as e:
-            self.logger.result(f"[settings_set_payload] Error building payload for '{key}': {e}")
-            return "{}"
-
-    def __looks_negative_payload(self, raw_body_str: str) -> bool:
-        """
-        Conservative heuristic: if payload uses 'invalid' values or keys ending with '_',
-        assume it's a negative/bad-request validation and do NOT auto-adjust.
-        """
-        try:
-            s = raw_body_str if isinstance(raw_body_str, str) else json.dumps(raw_body_str or {})
-        except Exception:
-            s = str(raw_body_str)
-
-        s_lower = s.lower()
-        # Case-insensitive detection for "invalid" / "invalid_type" style markers
-        if '"invalid"' in s_lower or "invalid_type" in s_lower:
-            return True
-        # Keys like "foo_" → also treat as negative/bad request
-        if re.search(r'"\w+_"\s*:', s):
-            return True
-        return False
-    
-    def __maybe_adjust_settings_set_payload(self, dab_body):
-        """
-        Positive tests only (best-effort): compare requested {key: value} to settings/list
-        and adjust to a supported value. If the payload looks intentionally negative, leave
-        it as-is. Also leave out-of-range numerics or wrong types as-is to avoid
-        interfering with negative tests. Handles a simple case of unquoted strings.
-        """
-        try:
-            # Normalize body
-            if isinstance(dab_body, dict):
-                body = dab_body
-                raw = json.dumps(dab_body)
+        request_key, raw_value, parse_err = self.__parse_single_setting_request(dab_request_body)
+        if parse_err is not None:
+            self.logger.warn(f"system/settings/set: could not parse request body ({parse_err}).")
+            if dab_request_body is None:
+                body_str = "{}"
+            elif isinstance(dab_request_body, str):
+                body_str = dab_request_body
             else:
-                raw = dab_body or "{}"
-                try:
-                    body = json.loads(raw)
-                except Exception:
-                    # Try tolerant coerce for one-key body
-                    coerced = self.__coerce_single_kv_json(raw)
-                    if coerced is None:
-                        # Can't fix → treat as negative/malformed; send as-is
-                        self.logger.warn(f"[SET precheck] Could not parse/repair payload; sending as-is. Raw={raw}")
-                        return dab_body
-                    body = coerced
-                    raw = json.dumps(coerced)
+                body_str = json.dumps(dab_request_body)
+            return body_str, None, ValidateCode.UNCERTAIN, f"\nsystem/settings/set: could not parse request ({parse_err}).\n"
 
-            # Only simple {key: value}
-            if not isinstance(body, dict) or len(body) != 1:
-                return dab_body
+        settings_map, err_log = self.__ensure_supported_settings(device_id)
+        if settings_map is None:
+            return None, None, ValidateCode.UNSUPPORT, err_log
 
-            # Negative/malformed heuristics → keep original
-            if self.__looks_negative_payload(raw):
-                self.logger.info("[SET precheck] Negative test detected (invalid/underscore key); sending payload as-is.")
-                return dab_body
+        supported, support_reason = is_setting_descriptor_supported(settings_map, request_key)
+        if not supported:
+            self.logger.info(support_reason)
+            return None, None, ValidateCode.UNSUPPORT, f"\n{support_reason}\n"
 
-            (k, v), = body.items()
+        log_lines = [f"[INFO] {support_reason}"]
 
-            # Capability/descriptor from settings/list
-            sup_map = self.__to_settings_map(EnforcementManager().get_supported_settings())
-            desc = sup_map.get(k)
+        # Fetch current value once to select an alternative value and prepare restore state.
+        has_current = False
+        current_value = None
+        restore_request = None
+        current_resp = self.__execute_cmd(device_id, "system/settings/get", "{}")
+        if isinstance(current_resp, dict) and current_resp.get("status") == 200 and request_key in current_resp:
+            has_current = True
+            current_value = current_resp[request_key]
+            restore_request = (
+                "system/settings/set",
+                json.dumps({request_key: current_value}),
+                {request_key: current_value},
+            )
+            log_lines.append(f"[INFO] Captured original '{request_key}' value from system/settings/get: {current_value!r}.")
+        else:
+            log_lines.append(
+                f"[WARN] Current value for '{request_key}' was not returned by system/settings/get; restore will be skipped."
+            )
 
-            # NEW: boolean descriptor + non-boolean value → treat as negative
-            if isinstance(desc, bool) and not isinstance(v, bool):
-                self.logger.info("[SET precheck] Boolean descriptor but non-boolean value provided; treating as negative test and sending payload as-is.")
-                return dab_body
+        if is_negative:
+            if raw_value == DYNAMIC_INVALID:
+                invalid_val, note = select_invalid_value(settings_map, request_key)
+                if invalid_val is None:
+                    return None, None, ValidateCode.UNSUPPORT, f"\n{note}\n"
+                resolved_body = json.dumps({request_key: invalid_val})
+                log_lines.append(f"[INFO] {note}")
+            else:
+                resolved_body = dab_request_body if isinstance(dab_request_body, str) else json.dumps(dab_request_body)
+                log_lines.append(f"[INFO] Negative test for '{request_key}'; sending invalid payload as-is.")
+            return resolved_body, restore_request, ValidateCode.SUPPORT, "\n".join(log_lines)
 
-            # If no descriptor, don't attempt to auto-fix (could be a neg test on unknown key)
-            if desc is None:
-                self.logger.info(f"[SET precheck] '{k}' not in settings/list; sending payload as-is.")
-                return dab_body
+        # Positive test: select a supported alternative value different from current_value.
+        if raw_value == DYNAMIC_ALTERNATIVE:
+            selected, _changed, note = select_alternative_value(
+                settings_map, request_key, current_value=current_value, has_current=has_current
+            )
+            if selected is None:
+                return None, None, ValidateCode.UNSUPPORT, f"\n{note}\n"
+            resolved_body = json.dumps({request_key: selected})
+            log_lines.append(f"[INFO] {note}")
+            return resolved_body, restore_request, ValidateCode.SUPPORT, "\n".join(log_lines)
 
-            # If numeric range and value is out-of-range or non-numeric, treat as negative → as-is
-            if isinstance(desc, dict) and {"min", "max"}.issubset(desc.keys()):
-                if not isinstance(v, (int, float)):
-                    self.logger.info("[SET precheck] Non-numeric value for numeric range; treating as negative.")
-                    return dab_body
-                if not (desc["min"] <= v <= desc["max"]):
-                    self.logger.info("[SET precheck] Out-of-range numeric; treating as negative.")
-                    return dab_body
+        # Explicit literal positive payload (e.g. custom test case): keep if supported, else adapt.
+        if is_value_supported(settings_map, request_key, raw_value):
+            resolved_body = json.dumps({request_key: raw_value})
+            log_lines.append(f"[INFO] Explicit value {raw_value!r} for '{request_key}' is supported by system/settings/list.")
+            return resolved_body, restore_request, ValidateCode.SUPPORT, "\n".join(log_lines)
 
-            # If list of options and value type is clearly wrong, treat as negative
-            if isinstance(desc, list):
-                if desc and isinstance(desc[0], dict):
-                    if not isinstance(v, dict):
-                        self.logger.info("[SET precheck] Dict options but non-dict value; treating as negative.")
-                        return dab_body
-                else:
-                    # list of primitives
-                    if isinstance(v, (dict, list, bool)) or v is None:
-                        self.logger.info("[SET precheck] Primitive options but non-primitive/boolean value; treating as negative.")
-                        return dab_body
-
-            # Try to produce a supported payload (language etc.). If unchanged or '{}', keep original
-            adjusted = self.__settings_set_payload(k, preferred=v)
-            if not adjusted or adjusted == "{}":
-                return dab_body
-            if isinstance(dab_body, str) and adjusted.strip() == dab_body.strip():
-                return dab_body
-            if isinstance(dab_body, dict) and adjusted.strip() == json.dumps(dab_body):
-                return dab_body
-
-            self.logger.info(f"[SET precheck] Adjusting '{k}' to a supported value via settings/list.")
-            return adjusted
-        except Exception as e:
-            self.logger.warn(f"[SET precheck] Payload adjust error: {e}")
-            return dab_body
+        selected, _changed, note = select_alternative_value(
+            settings_map, request_key, current_value=current_value, has_current=has_current
+        )
+        if selected is None:
+            return None, None, ValidateCode.UNSUPPORT, f"\n{note}\n"
+        resolved_body = json.dumps({request_key: selected})
+        log_lines.append(f"[INFO] Requested value {raw_value!r} not in system/settings/list; {note}")
+        return resolved_body, restore_request, ValidateCode.SUPPORT, "\n".join(log_lines)
 
     def __execute_cmd(self, device_id, dab_topic, dab_body):
         # verbose detail about the command being sent
@@ -412,167 +243,21 @@ class DabChecker:
                 return ValidateCode.SUPPORT, ""
 
     def __precheck_system_settings_set(self, device_id, dab_request_body):
-        # 1) Parse request: must be single {key: value}
-        try:
-            if isinstance(dab_request_body, dict):
-                request_body = dab_request_body
-            else:
-                try:
-                    request_body = json.loads(dab_request_body or "{}")
-                except Exception:
-                    # Try tolerant coerce for one-key body (fix unquoted string)
-                    fixed = self.__coerce_single_kv_json(dab_request_body or "")
-                    if fixed is None:
-                        raise
-                    request_body = fixed
+        """Verify whether the target setting key is advertised as supported."""
+        request_key, _request_value, parse_err = self.__parse_single_setting_request(dab_request_body)
+        if parse_err is not None:
+            self.logger.warn(f"settings/set precheck: invalid request body ({parse_err}).")
+            return ValidateCode.UNCERTAIN, f"\nsettings/set: invalid request body ({parse_err}); UNCERTAIN.\n"
 
-            (request_key, request_value), = request_body.items()
-            self.logger.info(f"Parsed request: key='{request_key}', value='{request_value}'")
-        except Exception as e:
-            self.logger.warn(f"CRASH during request parsing: {e}")
-            return ValidateCode.UNCERTAIN, f"\nsettings/set: invalid request body ({e}); UNCERTAIN.\n"
+        settings_map, err_log = self.__ensure_supported_settings(device_id)
+        if settings_map is None:
+            return ValidateCode.UNSUPPORT, err_log
 
-        # 2) Ensure settings/list cache exists; if empty/malformed, re-fetch once
-        need_fetch = not EnforcementManager().check_supported_settings()
-        if not need_fetch:
-            try:
-                cached = EnforcementManager().get_supported_settings()
-                if not cached or (isinstance(cached, dict) and len(cached) == 0):
-                    self.logger.info("Cache present but empty → will re-fetch settings/list.")
-                    need_fetch = True
-            except Exception:
-                need_fetch = True
-
-        if need_fetch:
-            self.logger.info("Fetching settings/list from device...")
-            resp = self.__execute_cmd(device_id, "system/settings/list", "{}")
-            if not resp:
-                last = self.dab_tester.dab_client.last_error_code()
-                self.logger.warn(f"settings/list failed. Error code: {last}")
-                return ValidateCode.UNSUPPORT, f"\nsystem/settings/list unavailable (error {last}); cannot verify support for '{request_key}'.\n"
-            EnforcementManager().set_supported_settings(resp)
-            self.logger.info("Cache updated from device.")
-        else:
-            self.logger.info("Using existing data from cache.")
-
-        # 3) Interpret cache and decide support
-        try:
-            sup = EnforcementManager().get_supported_settings() or {}
-            sup = sup if isinstance(sup, dict) else json.loads(sup)
-            settings_map = sup.get("settings", sup) if isinstance(sup, dict) else {}
-            if not isinstance(settings_map, dict):
-                raise ValueError("settings cache not a dict")
-
-            # Defensive: ignore obvious meta keys
-            for meta in ("status", "statusText", "ts"):
-                settings_map.pop(meta, None)
-
-            # ---- MANDATORY KEY VALIDATION ----
-            if request_key not in settings_map:
-                sample = list(settings_map.keys())[:3]
-                hint = f" Known keys: {sample} (showing up to 3 of {len(settings_map)})." if sample else " No known settings advertised."
-                self.logger.info(f"'{request_key}' missing in cache.")
-                return ValidateCode.UNSUPPORT, f"\n'{request_key}' is not supported (missing in settings/list).{hint}\n"
-
-            desc = settings_map[request_key]
-            self.logger.info(f"Descriptor for '{request_key}': {type(desc).__name__}")
-
-            # Helper to preview lists nicely
-            def _preview_list(lst, n=3):
-                if not lst:
-                    return []
-                if isinstance(lst[0], dict):
-                    return [{k: d.get(k) for k in list(d.keys())[:3]} for d in lst[:n]]
-                return lst[:n]
-
-            # ----- Numeric range: {"min": x, "max": y}
-            if isinstance(desc, dict) and {"min", "max"}.issubset(desc.keys()):
-                accepted = f"[{desc['min']}, {desc['max']}]"
-                self.logger.info(f"Accepted domain for '{request_key}': numeric range {accepted}. Provided: {request_value}")
-                if not isinstance(request_value, (int, float)):
-                    return ValidateCode.UNCERTAIN, (
-                        f"\n'{request_key}': accepted numeric range {accepted}; provided value '{request_value}' is not numeric. Marking as UNCERTAIN.\n"
-                    )
-                if not (desc["min"] <= request_value <= desc["max"]):
-                    return ValidateCode.UNCERTAIN, (
-                        f"\n'{request_key}': accepted numeric range {accepted}; provided value {request_value} out of range. Marking as UNCERTAIN.\n"
-                    )
-                return ValidateCode.SUPPORT, (
-                    f"\n'{request_key}' supported. Accepted range {accepted}; provided {request_value} within range.\n"
-                )
-
-            # ----- Boolean capability flag: True/False indicates whether the setting is supported
-            if isinstance(desc, bool):
-                self.logger.info(
-                    f"Accepted type for '{request_key}': boolean (True/False); "
-                    f"capability advertised={desc}. Provided: {request_value} (type {type(request_value).__name__})"
-                )
-                # Do NOT fail/uncertain on type; we don't validate value here. Decide by capability:
-                if desc is False:
-                    return ValidateCode.UNSUPPORT, (
-                        f"\n'{request_key}' is NOT supported on this device (settings/list advertises capability=false). "
-                        f"Provided value: {request_value}.\n"
-                    )
-                # desc is True → supported
-                return ValidateCode.SUPPORT, (
-                    f"\n'{request_key}' supported (settings/list advertises capability=true). "
-                    f"Provided value noted: {request_value}.\n"
-                )
-
-            # ----- Enumerations / options: list of primitives or dicts
-            if isinstance(desc, list):
-                if not desc:
-                    # empty options list → UNSUPPORT
-                    self.logger.info(
-                        f"Accepted domain for '{request_key}': list of options; none available (0). Provided: {request_value}"
-                    )
-                    return ValidateCode.UNSUPPORT, (
-                        f"\n'{request_key}' is NOT supported on this device (no available options advertised in settings/list). "
-                        f"Provided value: {request_value}.\n"
-                    )
-
-                accepted_preview = _preview_list(desc)
-                shown = len(accepted_preview)
-                total = len(desc)
-                accepted_info = f"{accepted_preview} (showing {shown} of {total})"
-                self.logger.info(f" Accepted domain for '{request_key}': list of options; examples: {accepted_info}. Provided: {request_value}")
-
-                wants = request_value if isinstance(request_value, list) else [request_value]
-
-                if desc and isinstance(desc[0], dict):
-                    # subset-match for dict entries (e.g., {"width":3840,"height":2160})
-                    def _match(req_d, opt_d):
-                        return isinstance(req_d, dict) and all(req_d.get(k) == opt_d.get(k) for k in req_d.keys())
-                    ok = all(any(_match(w, opt) for opt in desc) for w in wants)
-                else:
-                    ok = all(w in desc for w in wants)
-
-                if not ok:
-                    return ValidateCode.UNCERTAIN, (
-                        f"\n'{request_key}': accepted options include {accepted_info}; provided {wants} not fully recognized. Marking as UNCERTAIN.\n"
-                    )
-                return ValidateCode.SUPPORT, (
-                    f"\n'{request_key}' supported. Provided {wants} within accepted options (e.g., {accepted_info}).\n"
-                )
-
-            # ----- Unknown/complex object: log keys and treat as supported by key presence
-            if isinstance(desc, dict):
-                keys_preview = list(desc.keys())[:6]
-                self.logger.info(f"Accepted domain for '{request_key}': object-like descriptor; keys (subset): {keys_preview}. Provided: {request_value}")
-                return ValidateCode.SUPPORT, (
-                    f"\n'{request_key}' supported (key present). Descriptor keys include {keys_preview}. "
-                    f"Provided value: {request_value}. Precheck cannot fully validate complex objects.\n"
-                )
-
-            # ----- Fallback for unrecognized descriptor types
-            self.logger.info(f"Unrecognized descriptor type for '{request_key}'. Provided: {request_value}")
-            return ValidateCode.UNCERTAIN, (
-                f"\n'{request_key}': descriptor type is unrecognized; provided value '{request_value}'. Marking as UNCERTAIN.\n"
-            )
-
-        except Exception as e:
-            self.logger.warn(f"CRASH during pre-check logic: {e}")
-            return ValidateCode.UNCERTAIN, f"\nAn error occurred during settings pre-check: {e}.\n"
+        supported, reason = is_setting_descriptor_supported(settings_map, request_key)
+        self.logger.info(reason)
+        if not supported:
+            return ValidateCode.UNSUPPORT, f"\n{reason}\n"
+        return ValidateCode.SUPPORT, f"\n{reason}\n"
 
     def __precheck_voice_set(self, device_id, dab_request_body):
         request_body = json.loads(dab_request_body)
@@ -945,43 +630,23 @@ class DabChecker:
         return validate_result, checker_log
 
     def __check_system_settings_set(self, device_id, dab_request_body):
+        """Verify via ``system/settings/get`` that the updated setting persisted."""
         dab_check_topic = "system/settings/get"
         dab_check_body = "{}"
 
-        # Use the *effective payload* if the set was auto-adjusted during send
-        effective_raw = self._last_effective_settings_payload or dab_request_body
-        request_body = json.loads(effective_raw)
-        (request_key, request_value), = request_body.items()
-
-        # If numeric-range and out-of-range was requested, expect device to clamp to nearest boundary.
-        expected_value = request_value
-        try:
-            sup_map = self.__to_settings_map(EnforcementManager().get_supported_settings())
-            desc = sup_map.get(request_key)
-            if isinstance(desc, dict) and {"min", "max"}.issubset(desc.keys()) and isinstance(request_value, (int, float)):
-                mn, mx = desc["min"], desc["max"]
-                if request_value < mn:
-                    expected_value = mn
-                    self.logger.info(f"[check] '{request_key}' requested {request_value} below min {mn} → expecting clamp to {mn}.")
-                elif request_value > mx:
-                    expected_value = mx
-                    self.logger.info(f"[check] '{request_key}' requested {request_value} above max {mx} → expecting clamp to {mx}.")
-        except Exception as e:
-            self.logger.warn(f"[check] clamp expectation compute error for '{request_key}': {e}")
+        request_key, expected_value, parse_err = self.__parse_single_setting_request(dab_request_body)
+        if parse_err is not None:
+            return False, f"\nsystem settings set check failed: invalid request ({parse_err})\n"
 
         validate_result = False
         actual_value = 'UNKNOWN'
 
         dab_response = self.__execute_cmd(device_id, dab_check_topic, dab_check_body)
-        if dab_response and request_key in dab_response:
+        if isinstance(dab_response, dict) and request_key in dab_response:
             actual_value = dab_response[request_key]
-            validate_result = True if actual_value == expected_value else False
+            validate_result = values_equal(actual_value, expected_value)
 
         checker_log = f"\nsystem settings set {request_key} Value, Expected: {expected_value}, Actual: {actual_value}\n"
-
-        # Clear after use to avoid leaking into next test
-        self._last_effective_settings_payload = None
-
         return validate_result, checker_log
 
     def __check_voice_set(self, device_id, dab_request_body):
