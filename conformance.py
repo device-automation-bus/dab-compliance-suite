@@ -180,7 +180,6 @@ CONFORMANCE_TEST_CASE = [
     ("voice/send-text",f'{{"requestText" : "Play lady Gaga music on YouTube", "voiceSystem": "invalid"}}', dab.voice.send_text, 10000, "Conformance With VA Bad Request4", "2.0", True),
     ("voice/send-text",f'{{"requestText" : "Play lady Gaga music on YouTube", "voiceSystem": true}}', dab.voice.send_text, 10000, "Conformance With VA Bad Request5", "2.0", True),
     ("version",' {}', dab.version.default, 200, "Conformance", "2.0", False),
-    ("system/restart",' {}', dab.system.restart, 30000, "Conformance", "2.0", False),
     ("applications/install", lambda: json.dumps(ensure_app_available(app_id="Sample_App", prompt_if_missing=False)), dab.applications.install, 120000, "Install App Conformance", "2.1", False),
     ("applications/install", lambda: json.dumps({"fileLocation": f""}), dab.applications.install, 120000, "Install App Conformance With Blank URL", "2.1", True),
     ("applications/install", lambda: json.dumps(build_incorrect_format_body()), dab.applications.install, 120000, "Install App Conformance With Incorrect Format", "2.1", True),    
@@ -201,4 +200,6 @@ CONFORMANCE_TEST_CASE = [
     ("system/power-mode/get", '{}', dab.system.power_mode_get, 200, "Conformance", "2.1" , False),
     ("system/power-mode/set", '{"powerMode": "Standby"}', dab.system.power_mode_set, 200, "Conformance", "2.1" , False),
     ("system/power-mode/set", '{"powerMode": "invalid"}', dab.system.power_mode_set, 200, "Conformance Bad Request", "2.1" , True),
+    ("health-check/get", '{}', dab.health_check.power_cycle_recovery, 60000, "Physical Power Cycle Recovery", "2.0", False),
+    ("system/restart",' {}', dab.system.restart, 30000, "Conformance", "2.0", False),
 ]
