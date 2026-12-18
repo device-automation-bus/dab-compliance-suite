@@ -2,6 +2,7 @@ import json
 import unittest
 from unittest import mock
 
+import dab_client
 import dab_tester
 import dab.content  # noqa: F401 - required before importing conformance on main
 import conformance
@@ -38,7 +39,7 @@ class FakePowerCycleClient:
         self._last_code = 200
         self._last_response = json.dumps({"status": 200, "healthy": True})
         self.timeouts_seen = []
-        self.ensure_connected_calls = 0
+        self.ensure_connected_calls = []
 
     def start_recovery_window(self):
         self.phase = "recovering"
@@ -60,8 +61,8 @@ class FakePowerCycleClient:
         elapsed = self.clock() - self.recovery_zero
         return self.discoverable_at is not None and elapsed >= self.discoverable_at
 
-    def ensure_connected(self, timeout=3.0):
-        self.ensure_connected_calls += 1
+    def ensure_connected(self, timeout=3.0, force=False):
+        self.ensure_connected_calls.append((timeout, force))
         if self.phase != "recovering" or self.broker_up_at is None:
             return True
         elapsed = self.clock() - self.recovery_zero
@@ -229,7 +230,10 @@ class PowerCycleRecoveryTests(unittest.TestCase):
         )
 
         self.assertTrue(ok)
-        self.assertGreater(client.ensure_connected_calls, 1)
+        self.assertGreater(len(client.ensure_connected_calls), 1)
+        # First call(s) force a fresh socket until broker comes back; once up, force=False.
+        self.assertTrue(client.ensure_connected_calls[0][1])
+        self.assertFalse(client.ensure_connected_calls[-1][1])
 
     def test_fails_when_device_does_not_recover_within_60s(self):
         clock = FakeClock()
@@ -370,6 +374,73 @@ class PowerCycleRecoveryTests(unittest.TestCase):
             res_restart = tester.Execute("mock-device-1", restart_case)
         self.assertEqual(res_restart.test_result, "PASS")
         self.assertEqual(tester.return_home_calls, 0)
+
+
+class DabClientReconnectTests(unittest.TestCase):
+    def _make_client_with_broker(self):
+        client = dab_client.DabClient()
+        client._broker_address = "10.0.0.10"
+        client._broker_port = 1883
+        return client
+
+    def test_returns_true_without_probing_when_connected_and_not_forced(self):
+        client = self._make_client_with_broker()
+        fake_mqtt = mock.MagicMock()
+        fake_mqtt.is_connected.return_value = True
+        client._DabClient__client = fake_mqtt
+
+        with mock.patch("dab_client.socket.create_connection") as mock_sock:
+            self.assertTrue(client.ensure_connected(timeout=1.0, force=False))
+            mock_sock.assert_not_called()
+
+    def test_returns_false_immediately_when_broker_port_unreachable(self):
+        client = self._make_client_with_broker()
+        fake_mqtt = mock.MagicMock()
+        fake_mqtt.is_connected.return_value = True
+        client._DabClient__client = fake_mqtt
+
+        with mock.patch("dab_client.socket.create_connection", side_effect=OSError("unreachable")), \
+             mock.patch("dab_client.mqtt.Client") as mock_mqtt_cls:
+            self.assertFalse(client.ensure_connected(timeout=1.0, force=True))
+            mock_mqtt_cls.assert_not_called()
+            self.assertIs(client._DabClient__client, fake_mqtt)
+
+    def test_force_reconnect_replaces_half_open_client_and_closes_old(self):
+        client = self._make_client_with_broker()
+        old_mqtt = mock.MagicMock()
+        old_mqtt.is_connected.return_value = True
+        old_mqtt.disconnect.side_effect = OSError("broken pipe")
+        client._DabClient__client = old_mqtt
+
+        new_mqtt = mock.MagicMock()
+        new_mqtt.is_connected.return_value = True
+
+        with mock.patch("dab_client.socket.create_connection") as mock_sock, \
+             mock.patch("dab_client.mqtt.Client", return_value=new_mqtt) as mock_mqtt_cls:
+            self.assertTrue(client.ensure_connected(timeout=1.0, force=True))
+            mock_sock.assert_called_once()
+            # Fresh unique client ID prevents session takeover ping-pong on external brokers.
+            self.assertTrue(mock_mqtt_cls.call_args[0][0].startswith("mqtt5_client_"))
+            self.assertIs(client._DabClient__client, new_mqtt)
+            old_mqtt.disconnect.assert_called_once()
+            old_mqtt.loop_stop.assert_called_once()
+
+    def test_failed_handshake_cleans_up_new_client_and_preserves_old(self):
+        client = self._make_client_with_broker()
+        old_mqtt = mock.MagicMock()
+        old_mqtt.is_connected.return_value = False
+        client._DabClient__client = old_mqtt
+
+        new_mqtt = mock.MagicMock()
+        new_mqtt.is_connected.return_value = False
+
+        with mock.patch("dab_client.socket.create_connection"), \
+             mock.patch("dab_client.mqtt.Client", return_value=new_mqtt), \
+             mock.patch("dab_client.sleep"):
+            self.assertFalse(client.ensure_connected(timeout=0.2, force=True))
+            self.assertIs(client._DabClient__client, old_mqtt)
+            new_mqtt.disconnect.assert_called_once()
+            new_mqtt.loop_stop.assert_called_once()
 
 
 if __name__ == "__main__":

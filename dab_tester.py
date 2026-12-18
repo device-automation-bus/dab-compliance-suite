@@ -862,9 +862,9 @@ class DabTester:
                             for chunk in chunks:
                                 log(test_result, str(chunk))
                         else:
-                            log(test_result, resp_text)
+                            log(test_result, final_resp_text)
                     except Exception:
-                        log(test_result, resp_text)
+                        log(test_result, final_resp_text)
 
 
 

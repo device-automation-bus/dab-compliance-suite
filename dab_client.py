@@ -5,6 +5,7 @@ from paho.mqtt.packettypes import PacketTypes
 import paho.mqtt.client as mqtt
 import json
 import socket
+import threading
 import time
 import uuid
 from logger import LOGGER 
@@ -60,13 +61,28 @@ class DabClient:
         self.__client.connect(broker_address, port=broker_port)
         self.__client.loop_start()
 
-    def ensure_connected(self, timeout: float = 3.0) -> bool:
-        """Ensure the MQTT client is connected to the broker within ``timeout`` seconds.
+    @staticmethod
+    def _close_client(client, join_timeout: float = 0.5):
+        """Best-effort disconnect/stop without blocking indefinitely on a stuck socket."""
+        def _shutdown():
+            for method in ("disconnect", "loop_stop"):
+                try:
+                    getattr(client, method)()
+                except Exception:
+                    pass
 
-        Handles on-device MQTT brokers that drop connections during a physical
-        power cycle without blocking on long OS TCP connect timeouts.
+        closer = threading.Thread(target=_shutdown, daemon=True)
+        closer.start()
+        closer.join(timeout=join_timeout)
+
+    def ensure_connected(self, timeout: float = 3.0, force: bool = False) -> bool:
+        """Ensure the MQTT client has a live broker connection within ``timeout`` seconds.
+
+        When ``force=True``, opens a fresh MQTT connection after verifying TCP
+        reachability so silent half-open TCP sockets (common when an on-device
+        broker loses AC power) do not mask recovery.
         """
-        if self.__client.is_connected():
+        if not force and self.__client.is_connected():
             return True
         if not self._broker_address or not self._broker_port:
             return False
@@ -74,27 +90,30 @@ class DabClient:
         deadline = time.monotonic() + max(0.2, float(timeout))
         probe_timeout = max(0.2, min(float(timeout), 2.0))
         try:
-            sock = socket.create_connection((self._broker_address, self._broker_port), timeout=probe_timeout)
-            sock.close()
+            with socket.create_connection((self._broker_address, self._broker_port), timeout=probe_timeout):
+                pass
         except OSError:
             return False
 
+        old_client = self.__client
+        new_client = mqtt.Client(f"mqtt5_client_{uuid.uuid4().hex[:8]}", protocol=mqtt.MQTTv5)
+        new_client.reconnect_delay_set(min_delay=1, max_delay=5)
         try:
-            self.__client.loop_stop()
-            self.__client.connect(self._broker_address, port=self._broker_port)
-            self.__client.loop_start()
+            new_client.connect(self._broker_address, port=self._broker_port)
+            new_client.loop_start()
         except Exception:
-            try:
-                self.__client.loop_start()
-            except Exception:
-                pass
+            self._close_client(new_client)
             return False
 
         while time.monotonic() < deadline:
-            if self.__client.is_connected():
+            if new_client.is_connected():
+                self.__client = new_client
+                self._close_client(old_client)
                 return True
             sleep(0.1)
-        return bool(self.__client.is_connected())
+
+        self._close_client(new_client)
+        return False
 
     def request(self,device_id,operation,msg="{}",timeout=90):
         # Send request and block until get the response or timeout
