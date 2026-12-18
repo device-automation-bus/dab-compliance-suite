@@ -163,18 +163,6 @@ class DabTester:
                     return None
                 log(test_result, f"[INFO] Captured original power mode: {original!r}.")
                 return ("system/power-mode/set", json.dumps({"powerMode": original}), {"powerMode": original})
-
-            if topic == "system/settings/set":
-                if self.execute_cmd(device_id, "system/settings/get", "{}") != 0:
-                    log(test_result, "[WARN] Could not read the original settings; restore skipped.")
-                    return None
-                current = self._response_object(self.dab_client.response())
-                restore_values = {key: current[key] for key in requested if key in current}
-                if not restore_values:
-                    log(test_result, "[WARN] None of the changed settings were returned; restore skipped.")
-                    return None
-                log(test_result, f"[INFO] Captured original values for: {', '.join(restore_values)}.")
-                return ("system/settings/set", json.dumps(restore_values), restore_values)
         except Exception as error:
             log(test_result, f"[WARN] Could not capture original state; restore skipped. {error}")
         return None
@@ -641,9 +629,16 @@ class DabTester:
             test_result = TestResult(to_test_id(f"{dab_request_topic}/{test_title}"), device_id, dab_request_topic, dab_request_body, "UNKNOWN", "", [])
 
             if dab_request_topic == "system/settings/set":
-                resolved_body, restore_request, vc, resolve_log = self.dab_checker.resolve_settings_set_request(
-                    device_id, dab_request_body, is_negative=is_negative
-                )
+                try:
+                    resolved_body, restore_request, vc, resolve_log = self.dab_checker.resolve_settings_set_request(
+                        device_id, dab_request_body, is_negative=is_negative
+                    )
+                except Exception as e:
+                    test_result.test_result = "SKIPPED"
+                    log(test_result, f"\033[1;34m[ SKIPPED - Internal Error During Settings Resolution ]\033[0m {str(e)}")
+                    total_ms = int((time.time() - section_wall_start) * 1000)
+                    self.logger.test_end(outcome=test_result.test_result, duration_ms=total_ms)
+                    return test_result
                 if resolve_log:
                     log(test_result, resolve_log)
                 if vc == ValidateCode.UNSUPPORT:

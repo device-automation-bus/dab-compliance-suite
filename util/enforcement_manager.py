@@ -134,11 +134,21 @@ class EnforcementManager:
             ValidateCode.UNSUPPORT, target doesn't support the setting.
             ValidateCode.UNCERTAIN, uncertain whether the target support the setting.
         """
-        if not self.supported_settings:
+        raw = self.supported_settings
+        if isinstance(raw, str):
+            try:
+                raw = json.loads(raw)
+            except Exception:
+                return ValidateCode.UNCERTAIN
+
+        if not isinstance(raw, dict) or not raw:
             return ValidateCode.UNCERTAIN
 
-        settings_map = extract_settings_map(self.supported_settings)
-        if not settings_map:
+        if "status" in raw and raw.get("status") != 200:
+            return ValidateCode.UNCERTAIN
+
+        settings_map = extract_settings_map(raw)
+        if not settings_map and raw.get("status") != 200:
             return ValidateCode.UNCERTAIN
 
         supported, _ = is_setting_descriptor_supported(settings_map, setting)

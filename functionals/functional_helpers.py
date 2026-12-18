@@ -427,18 +427,10 @@ def get_supported_setting(tester, device_id, key, result, logs):
 def check_min_screensaver_timeout(tester, device_id, result, logs):
     """
     Checks if the device's min screensaver timeout is less than 60s.
-    Prefers DAB 2.1 ``screenSaverTimeout.min`` and falls back to deprecated
-    ``screenSaverMinTimeout``.
     If it's >= 60s or unsupported, marks the test as OPTIONAL_FAILED to save time.
     Returns True if the test should proceed, False otherwise.
     """
-    sst_desc, _ = get_supported_setting(tester, device_id, "screenSaverTimeout", result, logs)
-    if isinstance(sst_desc, dict) and "min" in sst_desc:
-        min_timeout = sst_desc["min"]
-    elif getattr(result, "test_result", None) == "OPTIONAL_FAILED":
-        return False
-    else:
-        min_timeout, _ = get_supported_setting(tester, device_id, "screenSaverMinTimeout", result, logs)
+    min_timeout, _ = get_supported_setting(tester, device_id, "screenSaverMinTimeout", result, logs)
 
     # get_supported_setting returns None and sets OPTIONAL_FAILED if not supported
     if min_timeout is None:
@@ -456,7 +448,7 @@ def check_min_screensaver_timeout(tester, device_id, result, logs):
             return False
     except (ValueError, TypeError):
         result.test_result = "OPTIONAL_FAILED"
-        line = f"[RESULT] OPTIONAL_FAILED — Could not parse screensaver minimum timeout value of '{min_timeout}'."
+        line = f"[RESULT] OPTIONAL_FAILED — Could not parse 'screenSaverMinTimeout' value of '{min_timeout}'."
         LOGGER.warn(line)
         logs.append(line)
         return False

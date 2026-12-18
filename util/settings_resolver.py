@@ -47,19 +47,33 @@ def dynamic_invalid_setting_body(setting_key: str) -> str:
 
 def is_number(value) -> bool:
     """Return True if ``value`` is a finite int or float (excluding booleans)."""
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, int):
+        return True
+    return isinstance(value, float) and math.isfinite(value)
+
+
+def _is_integral_number(value) -> bool:
+    """Return True if ``value`` is an int or a finite whole-number float."""
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, int):
+        return True
+    return isinstance(value, float) and math.isfinite(value) and value.is_integer()
 
 
 def values_equal(a, b) -> bool:
     """Compare JSON setting values without conflating booleans with integers.
 
-    Numeric types (``int`` and ``float``) are compared by numeric value so
-    ``60`` equals ``60.0``, while ``True`` never equals ``1``.
+    Numeric types (``int`` and ``float``) are compared directly by numeric value
+    so ``60`` equals ``60.0`` without int-to-float precision loss or overflow,
+    while ``True`` never equals ``1``.
     """
     if isinstance(a, bool) or isinstance(b, bool):
         return type(a) is type(b) and a == b
     if is_number(a) and is_number(b):
-        return float(a) == float(b)
+        return a == b
     if isinstance(a, dict) and isinstance(b, dict):
         return a.keys() == b.keys() and all(values_equal(a[k], b[k]) for k in a)
     if isinstance(a, list) and isinstance(b, list):
@@ -89,6 +103,11 @@ def extract_settings_map(supported_settings) -> dict:
     return {k: v for k, v in source.items() if k not in _META_KEYS}
 
 
+def _is_legacy_min_only(setting_key: str, source_key) -> bool:
+    """Return True when ``screenSaverTimeout`` fell back to deprecated ``screenSaverMinTimeout``."""
+    return setting_key == "screenSaverTimeout" and source_key == "screenSaverMinTimeout"
+
+
 def get_effective_setting_descriptor(settings_map: dict, setting_key: str):
     """Look up the effective descriptor for ``setting_key`` in ``settings_map``.
 
@@ -106,7 +125,7 @@ def get_effective_setting_descriptor(settings_map: dict, setting_key: str):
     if setting_key == "screenSaverTimeout" and "screenSaverMinTimeout" in settings_map:
         min_timeout = settings_map["screenSaverMinTimeout"]
         if is_number(min_timeout) and min_timeout >= 0:
-            return {"min": min_timeout, "_legacy_min_only": True}, "screenSaverMinTimeout"
+            return {"min": min_timeout}, "screenSaverMinTimeout"
     return None, None
 
 
@@ -135,7 +154,7 @@ def is_setting_descriptor_supported(settings_map: dict, setting_key: str):
         return True, f"'{setting_key}' is supported ({len(desc)} option(s) advertised)."
 
     if isinstance(desc, dict):
-        if desc.get("_legacy_min_only"):
+        if _is_legacy_min_only(setting_key, source_key):
             return True, f"'screenSaverTimeout' supported via deprecated '{source_key}' (min={desc['min']})."
         if "min" in desc and "max" in desc:
             mn, mx = desc["min"], desc["max"]
@@ -143,13 +162,9 @@ def is_setting_descriptor_supported(settings_map: dict, setting_key: str):
                 return False, f"'{setting_key}' has invalid numeric range descriptor {desc!r}."
             if setting_key == "screenSaverTimeout" and mn < 0:
                 return False, f"'{setting_key}' has negative minimum timeout ({mn})."
-            if "values" in desc:
+            if setting_key == "screenSaverTimeout" and "values" in desc:
                 vals = desc["values"]
-                if (
-                    not isinstance(vals, list)
-                    or not vals
-                    or not all(is_number(v) and (setting_key != "screenSaverTimeout" or v >= 0) for v in vals)
-                ):
+                if not isinstance(vals, list) or not vals or not all(is_number(v) and v >= 0 for v in vals):
                     return False, f"'{setting_key}' has invalid discrete values descriptor {desc!r}."
                 return True, f"'{setting_key}' is supported with fixed values {vals} (range [{mn}, {mx}])."
             return True, f"'{setting_key}' is supported with numeric range [{mn}, {mx}]."
@@ -167,7 +182,7 @@ def is_value_supported(settings_map: dict, setting_key: str, value) -> bool:
     if not supported:
         return False
 
-    desc, _ = get_effective_setting_descriptor(settings_map, setting_key)
+    desc, source_key = get_effective_setting_descriptor(settings_map, setting_key)
     if isinstance(desc, bool):
         return isinstance(value, str) if setting_key == "identifierForAdvertising" else isinstance(value, bool)
 
@@ -177,9 +192,9 @@ def is_value_supported(settings_map: dict, setting_key: str, value) -> bool:
     if isinstance(desc, dict):
         if not is_number(value):
             return False
-        if desc.get("_legacy_min_only"):
+        if _is_legacy_min_only(setting_key, source_key):
             return value >= desc["min"]
-        if "values" in desc:
+        if setting_key == "screenSaverTimeout" and "values" in desc:
             return any(values_equal(value, opt) for opt in desc["values"])
         return desc["min"] <= value <= desc["max"]
 
@@ -232,13 +247,13 @@ def select_alternative_value(settings_map: dict, setting_key: str, current_value
         return chosen, False, f"Only 1 supported option {chosen!r} advertised for '{setting_key}' (already current); testing idempotent set."
 
     if isinstance(desc, dict):
-        if desc.get("_legacy_min_only"):
+        if _is_legacy_min_only(setting_key, source_key):
             mn = desc["min"]
-            base = int(mn) if isinstance(mn, int) or float(mn).is_integer() else mn
-            chosen, _ = _pick_from_options([base, base + 60, base + 120], current_value, has_current)
-            return chosen, True, f"Selected alternative '{setting_key}'={chosen} via deprecated '{source_key}' (min={mn}, current={current_value!r})."
+            base = int(mn) if _is_integral_number(mn) else mn
+            chosen, changed = _pick_from_options([base, base + 60, base + 120], current_value, has_current)
+            return chosen, changed, f"Selected alternative '{setting_key}'={chosen} via deprecated '{source_key}' (min={mn}, current={current_value!r})."
 
-        if "values" in desc:
+        if setting_key == "screenSaverTimeout" and "values" in desc:
             vals = desc["values"]
             chosen, changed = _pick_from_options(vals, current_value, has_current)
             if changed:
@@ -247,12 +262,14 @@ def select_alternative_value(settings_map: dict, setting_key: str, current_value
 
         mn, mx = desc["min"], desc["max"]
         if values_equal(mn, mx):
-            changed = not (has_current and values_equal(mn, current_value))
-            return mn, changed, f"Advertised range [{mn}, {mx}] for '{setting_key}' has a single value {mn}."
+            chosen_single = int(mn) if _is_integral_number(mn) else mn
+            changed = not (has_current and values_equal(chosen_single, current_value))
+            return chosen_single, changed, f"Advertised range [{mn}, {mx}] for '{setting_key}' has a single value {chosen_single}."
 
-        if isinstance(mn, int) and isinstance(mx, int):
-            mid = (mn + mx) // 2
-            raw_candidates = [mid, mid + 1, mid - 1, mn, mx]
+        if _is_integral_number(mn) and _is_integral_number(mx):
+            i_mn, i_mx = int(mn), int(mx)
+            mid = (i_mn + i_mx) // 2
+            raw_candidates = [mid, mid + 1, mid - 1, i_mn, i_mx]
         else:
             mid = (float(mn) + float(mx)) / 2.0
             raw_candidates = [mid, (float(mn) + mid) / 2.0, (mid + float(mx)) / 2.0, mn, mx]
@@ -288,17 +305,18 @@ def select_invalid_value(settings_map: dict, setting_key: str):
     desc, source_key = get_effective_setting_descriptor(settings_map, setting_key)
 
     if isinstance(desc, dict):
-        if desc.get("_legacy_min_only"):
+        offset = 60 if setting_key == "screenSaverTimeout" else 20
+        if _is_legacy_min_only(setting_key, source_key):
             mn = desc["min"]
             candidate = mn - 1 if mn > 0 else -1
             return candidate, f"Selected below-minimum '{setting_key}'={candidate} (< deprecated '{source_key}'={mn})."
 
-        if "values" in desc:
+        if setting_key == "screenSaverTimeout" and "values" in desc:
             vals = desc["values"]
             sorted_vals = sorted(vals)
             for v0, v1 in zip(sorted_vals, sorted_vals[1:]):
                 if v1 - v0 > 1:
-                    if float(v0).is_integer() and float(v1).is_integer():
+                    if _is_integral_number(v0) and _is_integral_number(v1):
                         i0, i1 = int(v0), int(v1)
                         cand = i0 + 60 if (i0 + 60) < i1 else (i0 + i1) // 2
                     else:
@@ -306,11 +324,11 @@ def select_invalid_value(settings_map: dict, setting_key: str):
                     if not any(values_equal(cand, existing) for existing in vals):
                         return cand, f"Selected unlisted in-range '{setting_key}'={cand} (not in advertised values {vals})."
             upper = max(desc["max"], sorted_vals[-1])
-            cand = upper + (60 if setting_key == "screenSaverTimeout" else 20)
+            cand = upper + offset
             return cand, f"Selected out-of-range '{setting_key}'={cand} (not in advertised values {vals})."
 
         mx = desc["max"]
-        cand = mx + 20
+        cand = mx + offset
         return cand, f"Selected out-of-range '{setting_key}'={cand} (exceeds advertised max={mx})."
 
     if isinstance(desc, list):

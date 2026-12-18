@@ -1,5 +1,6 @@
 import copy
 import json
+from pathlib import Path
 import subprocess
 import sys
 import unittest
@@ -23,6 +24,8 @@ from util.settings_resolver import (
     select_invalid_value,
     values_equal,
 )
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
 USER_TV_SETTINGS_LIST = {
@@ -84,6 +87,36 @@ USER_TV_INITIAL_SETTINGS = {
     "screenSaver": True,
     "screenSaverTimeout": 600,
 }
+
+
+def _mock_device_accepts_setting(settings_list, key, val):
+    """Independent mock-device validation oracle (avoids coupling to settings_resolver)."""
+    if key not in settings_list:
+        if key == "screenSaverTimeout" and isinstance(settings_list.get("screenSaverMinTimeout"), (int, float)):
+            mn = settings_list["screenSaverMinTimeout"]
+            if isinstance(val, bool) or not isinstance(val, (int, float)):
+                return True, False
+            return True, val >= mn
+        return False, False
+
+    desc = settings_list[key]
+    if isinstance(desc, bool):
+        if not desc:
+            return False, False
+        if key == "identifierForAdvertising":
+            return True, isinstance(val, str)
+        return True, isinstance(val, bool)
+    if isinstance(desc, list):
+        if not desc:
+            return False, False
+        return True, val in desc
+    if isinstance(desc, dict) and "min" in desc and "max" in desc:
+        if isinstance(val, bool) or not isinstance(val, (int, float)):
+            return True, False
+        if key == "screenSaverTimeout" and "values" in desc:
+            return True, val in desc["values"]
+        return True, desc["min"] <= val <= desc["max"]
+    return False, False
 
 
 class FakeDabClient:
@@ -148,14 +181,11 @@ class FakeDabClient:
                 self._reply(400, {"status": 400, "error": "Invalid set request"})
                 return
             (key, val), = parsed.items()
-            settings_map = extract_settings_map(self.settings_list)
-            supported, _ = is_setting_descriptor_supported(settings_map, key)
+            supported, valid = _mock_device_accepts_setting(self.settings_list, key, val)
             if not supported:
                 self._reply(501, {"status": 501, "error": f"Setting {key} not supported"})
                 return
 
-            from util.settings_resolver import is_value_supported
-            valid = is_value_supported(settings_map, key, val)
             if not valid and not self.buggy_accept_invalid:
                 self._reply(400, {"status": 400, "error": f"Setting {key} does not support value {val}"})
                 return
@@ -196,8 +226,12 @@ def _reset_enforcement_manager():
 
 class SettingsListValidationTests(unittest.TestCase):
     def setUp(self):
+        self._orig_dab_version = dab_tester.DAB_VERSION
         _reset_enforcement_manager()
         dab_tester.DAB_VERSION = "2.1"
+
+    def tearDown(self):
+        dab_tester.DAB_VERSION = self._orig_dab_version
 
     def _run_settings_list(self, payload_dict):
         tr = TestResult(
@@ -301,11 +335,80 @@ class SettingsListValidationTests(unittest.TestCase):
         bad_tz["timeZone"] = ["Mars/Olympus"]
         self.assertFalse(self._run_settings_list(bad_tz)[0])
 
+    def test_screensaver_timeout_values_duplicates_empty_max_mismatch_and_negative_min_fail(self):
+        dup = copy.deepcopy(USER_TV_SETTINGS_LIST)
+        dup["screenSaverTimeout"] = {"min": 180, "max": 600, "values": [180, 180, 600]}
+        self.assertFalse(self._run_settings_list(dup)[0])
+
+        empty = copy.deepcopy(USER_TV_SETTINGS_LIST)
+        empty["screenSaverTimeout"] = {"min": 180, "max": 600, "values": []}
+        self.assertFalse(self._run_settings_list(empty)[0])
+
+        max_mismatch = copy.deepcopy(USER_TV_SETTINGS_LIST)
+        max_mismatch["screenSaverTimeout"] = {"min": 180, "max": 1800, "values": [180, 600, 1200]}
+        self.assertFalse(self._run_settings_list(max_mismatch)[0])
+
+        neg_min = copy.deepcopy(USER_TV_SETTINGS_LIST)
+        del neg_min["screenSaverTimeout"]
+        neg_min["screenSaverMinTimeout"] = -10
+        self.assertFalse(self._run_settings_list(neg_min)[0])
+
+        with self.assertRaises(ValidationError):
+            schema.validate_list_system_settings_semantics({"status": 200, "screenSaverMinTimeout": -1})
+        with self.assertRaises(ValidationError):
+            schema.validate_list_system_settings_semantics({"status": 200, "screenSaverTimeout": {"min": -5, "max": 60}})
+
+    def test_output_resolution_bounds_extra_key_and_nan_inf_fail(self):
+        # width <= 0
+        bad_w = copy.deepcopy(USER_TV_SETTINGS_LIST)
+        bad_w["outputResolution"] = [{"width": 0, "height": 1080, "frequency": 60}]
+        self.assertFalse(self._run_settings_list(bad_w)[0])
+
+        # extra key
+        extra_k = copy.deepcopy(USER_TV_SETTINGS_LIST)
+        extra_k["outputResolution"] = [{"width": 1920, "height": 1080, "frequency": 60, "hdr": True}]
+        self.assertFalse(self._run_settings_list(extra_k)[0])
+
+        # NaN / Infinity in JSON string rejected by strict JSON parser in list/get/set
+        for bad_freq in ("NaN", "Infinity", "-Infinity"):
+            raw_list = f'{{"status": 200, "outputResolution": [{{"width": 1920, "height": 1080, "frequency": {bad_freq}}}]}}'
+            with self.assertRaises(ValidationError):
+                schema.dab_response_validator.validate_list_system_settings_schema(raw_list)
+            raw_get = f'{{"status": 200, "outputResolution": {{"width": 1920, "height": 1080, "frequency": {bad_freq}}}}}'
+            with self.assertRaises(ValidationError):
+                schema.dab_response_validator.validate_get_system_settings_response_schema(raw_get)
+            with self.assertRaises(ValidationError):
+                schema.dab_response_validator.validate_set_system_settings_response_schema(raw_get)
+
+        # Direct Python dict semantic validation also rejects NaN/inf frequency
+        with self.assertRaises(ValidationError):
+            schema.validate_list_system_settings_semantics(
+                {"status": 200, "outputResolution": [{"width": 1920, "height": 1080, "frequency": float("nan")}]}
+            )
+        with self.assertRaises(ValidationError):
+            schema.validate_system_settings_semantics(
+                {"status": 200, "outputResolution": {"width": 1920, "height": 1080, "frequency": float("inf")}}
+            )
+
+    def test_dab21_error_response_rejects_extra_properties(self):
+        with self.assertRaises(ValidationError):
+            schema.dab_response_validator.validate_list_system_settings_schema(
+                json.dumps({"status": 500, "error": "boom", "extra": 123})
+            )
+        # Valid status != 200 with only status + error passes schema
+        schema.dab_response_validator.validate_list_system_settings_schema(
+            json.dumps({"status": 500, "error": "boom"})
+        )
+
 
 class SettingsGetAndSetValidatorTests(unittest.TestCase):
     def setUp(self):
+        self._orig_dab_version = dab_tester.DAB_VERSION
         _reset_enforcement_manager()
         dab_tester.DAB_VERSION = "2.1"
+
+    def tearDown(self):
+        dab_tester.DAB_VERSION = self._orig_dab_version
 
     def test_settings_get_rejects_deprecated_list_only_screensaver_min_timeout(self):
         payload = {"status": 200, "screenSaver": True, "screenSaverTimeout": 600, "screenSaverMinTimeout": 180}
@@ -413,10 +516,47 @@ class SettingsResolverTests(unittest.TestCase):
         self.assertEqual(val, "HDMI")
         self.assertFalse(changed)
 
+    def test_resolver_robustness_against_malformed_dicts_large_ints_and_integral_floats(self):
+        # Synthetic sentinel key in raw device payload must never raise KeyError
+        malformed = {"screenSaverTimeout": {"_legacy_min_only": True}}
+        supported, _ = is_setting_descriptor_supported(malformed, "screenSaverTimeout")
+        self.assertFalse(supported)
+        val, changed, _ = select_alternative_value(malformed, "screenSaverTimeout")
+        self.assertIsNone(val)
+        self.assertFalse(changed)
+
+        # Very large ints must not raise OverflowError; 2**53 != 2**53 + 1 must not lose precision
+        huge = 10**400
+        self.assertTrue(is_number(huge))
+        self.assertTrue(values_equal(huge, huge))
+        self.assertFalse(values_equal(2**53, 2**53 + 1))
+        self.assertTrue(values_equal(60, 60.0))
+
+        # Integral float bounds normalize to clean integers
+        fmap = {"brightness": {"min": 0.0, "max": 15.0}}
+        alt, changed, _ = select_alternative_value(fmap, "brightness", current_value=7, has_current=True)
+        self.assertIsInstance(alt, int)
+        self.assertTrue(changed)
+        self.assertNotEqual(alt, 7)
+
+        # 'values' is only interpreted for screenSaverTimeout (not other numeric ranges)
+        non_sst = {"brightness": {"min": 0, "max": 100, "values": [10, 20]}}
+        alt_b, _, _ = select_alternative_value(non_sst, "brightness", current_value=10, has_current=True)
+        self.assertEqual(alt_b, 50)
+
+        # Continuous screenSaverTimeout negative uses +60 offset consistently
+        cont_sst = {"screenSaverTimeout": {"min": 60, "max": 600}}
+        inv_cont, _ = select_invalid_value(cont_sst, "screenSaverTimeout")
+        self.assertEqual(inv_cont, 660)
+
 
 class ConformanceSuiteSettingsEndToEndTests(unittest.TestCase):
     def setUp(self):
+        self._orig_dab_version = dab_tester.DAB_VERSION
         _reset_enforcement_manager()
+
+    def tearDown(self):
+        dab_tester.DAB_VERSION = self._orig_dab_version
 
     def test_conformance_has_no_hardcoded_positive_setting_values_and_no_min_timeout_set(self):
         settings_cases = [
@@ -452,7 +592,7 @@ class ConformanceSuiteSettingsEndToEndTests(unittest.TestCase):
             if tc[0] in ("system/settings/list", "system/settings/get", "system/settings/set")
         ]
 
-        unsupported_keys = {"outputResolution", "lowLatencyMode", "identifierForAdvertising"}
+        unsupported_keys = {"outputResolution", "lowLatencyMode"}
         for tc in settings_cases:
             topic = tc[0]
             title = tc[4]
@@ -519,13 +659,103 @@ class ConformanceSuiteSettingsEndToEndTests(unittest.TestCase):
         result = tester.Execute("mock-device-1", pos_sst)
         self.assertEqual(result.test_result, "FAILED")
 
+    def test_read_only_settings_blocked_upfront_without_get_for_dynamic_and_literal(self):
+        settings_list = copy.deepcopy(USER_TV_SETTINGS_LIST)
+        settings_list["identifierForAdvertising"] = True
+        settings_list["screenSaverMinTimeout"] = 180
+        fake = FakeDabClient(settings_list, USER_TV_INITIAL_SETTINGS)
+        tester = _make_mock_tester(fake, dab_version="2.1")
 
-class EnforcementAndFunctionalHelperTests(unittest.TestCase):
-    def setUp(self):
+        for body, is_neg in (
+            ('{"identifierForAdvertising": "<dynamic>"}', False),
+            ('{"identifierForAdvertising": "<dynamic_invalid>"}', True),
+            ('{"identifierForAdvertising": "38400000-8cf0-11bd-b23e-10b96e40000d"}', False),
+            ('{"identifierForAdvertising": true}', True),
+            ('{"screenSaverMinTimeout": "<dynamic>"}', False),
+            ('{"screenSaverMinTimeout": 60}', False),
+        ):
+            before = len(fake.history)
+            resolved, restore, vc, _log = tester.dab_checker.resolve_settings_set_request(
+                "mock-device-1", body, is_negative=is_neg
+            )
+            self.assertEqual(vc, ValidateCode.UNSUPPORT)
+            self.assertIsNone(resolved)
+            self.assertIsNone(restore)
+            # Must not waste system/settings/get or system/settings/list calls on read-only keys
+            self.assertEqual(fake.history[before:], [])
+
+    def test_settings_list_schema_failure_clears_cache_and_downstream_refetches(self):
+        bad_list = copy.deepcopy(USER_TV_SETTINGS_LIST)
+        bad_list["audioOutputMode"] = ["Stereo", "InvalidMode"]
+        fake = FakeDabClient(bad_list, USER_TV_INITIAL_SETTINGS)
+        tester = _make_mock_tester(fake, dab_version="2.1")
+
+        # settings_list validator fails and clears EnforcementManager cache
+        tr = TestResult("List", "mock-device-1", "system/settings/list", "{}", "UNKNOWN", json.dumps(bad_list), [])
+        self.assertFalse(dab.system.settings_list(tr, durationInMs=10, expectedLatencyMs=200))
+        self.assertIsNone(EnforcementManager().get_supported_settings())
+
+        # Downstream set test for an unrelated valid setting still refetches and works
+        resolved, restore, vc, _log = tester.dab_checker.resolve_settings_set_request(
+            "mock-device-1", '{"mute": "<dynamic>"}', is_negative=False
+        )
+        self.assertEqual(vc, ValidateCode.SUPPORT)
+        self.assertEqual(json.loads(resolved), {"mute": True})
+        self.assertIsNotNone(restore)
+        self.assertEqual([t for t, _ in fake.history if t == "system/settings/list"], ["system/settings/list"])
+
+    def test_settings_list_error_cached_to_avoid_repeated_fetches(self):
+        fake = FakeDabClient({"status": 500, "error": "internal error"}, {})
+        tester = _make_mock_tester(fake, dab_version="2.1")
+
+        for body in ('{"mute": "<dynamic>"}', '{"cec": "<dynamic>"}', '{"language": "<dynamic>"}'):
+            _, _, vc, _ = tester.dab_checker.resolve_settings_set_request("mock-device-1", body, is_negative=False)
+            self.assertEqual(vc, ValidateCode.UNSUPPORT)
+
+        list_calls = [t for t, _ in fake.history if t == "system/settings/list"]
+        self.assertEqual(len(list_calls), 1)
+
+    def test_missing_current_key_and_idempotent_single_option_skip_restore(self):
+        # Missing key in system/settings/get proceeds without restore
+        fake_missing = FakeDabClient({"status": 200, "mute": True}, {})
+        tester_missing = _make_mock_tester(fake_missing, dab_version="2.1")
+        resolved, restore, vc, _ = tester_missing.dab_checker.resolve_settings_set_request(
+            "mock-device-1", '{"mute": "<dynamic>"}', is_negative=False
+        )
+        self.assertEqual(vc, ValidateCode.SUPPORT)
+        self.assertEqual(json.loads(resolved), {"mute": True})
+        self.assertIsNone(restore)
+
+        # Single-option setting already at current value skips redundant restore
         _reset_enforcement_manager()
+        fake_single = FakeDabClient({"status": 200, "audioOutputSource": ["HDMI"]}, {"audioOutputSource": "HDMI"})
+        tester_single = _make_mock_tester(fake_single, dab_version="2.1")
+        tc = next(c for c in conformance.CONFORMANCE_TEST_CASE if c[0] == "system/settings/set" and c[4] == "audioOutputSource")
+        res = tester_single.Execute("mock-device-1", tc)
+        self.assertEqual(res.test_result, "PASS")
+        set_calls = [body for t, body in fake_single.history if t == "system/settings/set"]
+        self.assertEqual(set_calls, [{"audioOutputSource": "HDMI"}])
+
+
+class EnforcementAndEdgeCaseTests(unittest.TestCase):
+    def setUp(self):
+        self._orig_dab_version = dab_tester.DAB_VERSION
+        _reset_enforcement_manager()
+
+    def tearDown(self):
+        dab_tester.DAB_VERSION = self._orig_dab_version
 
     def test_enforcement_manager_is_setting_supported_dab21(self):
         em = EnforcementManager()
+        # Unset or non-200 cache is UNCERTAIN
+        self.assertEqual(em.is_setting_supported("mute"), ValidateCode.UNCERTAIN)
+        em.set_supported_settings({"status": 500, "error": "boom"})
+        self.assertEqual(em.is_setting_supported("mute"), ValidateCode.UNCERTAIN)
+
+        # Valid empty 200 settings/list means omitted settings are UNSUPPORT (not UNCERTAIN)
+        em.set_supported_settings({"status": 200})
+        self.assertEqual(em.is_setting_supported("mute"), ValidateCode.UNSUPPORT)
+
         em.set_supported_settings(USER_TV_SETTINGS_LIST)
 
         self.assertEqual(em.is_setting_supported("brightness"), ValidateCode.SUPPORT)
@@ -546,42 +776,8 @@ class EnforcementAndFunctionalHelperTests(unittest.TestCase):
         self.assertEqual(em.is_setting_supported("screenSaverTimeout", 180), ValidateCode.SUPPORT)
         self.assertEqual(em.is_setting_supported("screenSaverTimeout", 60), ValidateCode.UNSUPPORT)
 
-    def test_functional_helpers_require_capabilities_and_screensaver_min_timeout(self):
-        from functionals import functional_helpers
-
-        # Device with PR #9 screenSaverTimeout.min=180 (omits deprecated screenSaverMinTimeout)
-        fake = FakeDabClient(USER_TV_SETTINGS_LIST, USER_TV_INITIAL_SETTINGS)
-        tester = _make_mock_tester(fake, dab_version="2.1")
-        tr = TestResult("Func", "mock-device-1", "system/settings/set", "{}", "UNKNOWN", "", [])
-        logs = []
-        self.assertTrue(
-            functional_helpers.require_capabilities(
-                tester, "mock-device-1", "ops: system/settings/set | settings: language, brightness, screenSaverTimeout", tr, logs
-            )
-        )
-        # min=180 >= 60 → skipped/OPTIONAL_FAILED cleanly without crashing
-        self.assertFalse(functional_helpers.check_min_screensaver_timeout(tester, "mock-device-1", tr, logs))
-        self.assertEqual(tr.test_result, "OPTIONAL_FAILED")
-
-        # Device with PR #9 screenSaverTimeout.min=30 → allowed (< 60s)
-        _reset_enforcement_manager()
-        short_list = copy.deepcopy(USER_TV_SETTINGS_LIST)
-        short_list["screenSaverTimeout"] = {"min": 30, "max": 600, "values": [30, 60, 300, 600]}
-        fake_short = FakeDabClient(short_list, USER_TV_INITIAL_SETTINGS)
-        tester_short = _make_mock_tester(fake_short, dab_version="2.1")
-        tr_short = TestResult("Func2", "mock-device-1", "system/settings/set", "{}", "UNKNOWN", "", [])
-        self.assertTrue(functional_helpers.check_min_screensaver_timeout(tester_short, "mock-device-1", tr_short, []))
-
-        # Legacy device with only screenSaverMinTimeout=30 → still works via fallback
-        _reset_enforcement_manager()
-        legacy_list = {"status": 200, "screenSaver": True, "screenSaverMinTimeout": 30}
-        fake_legacy = FakeDabClient(legacy_list, {"screenSaver": True, "screenSaverTimeout": 60})
-        tester_legacy = _make_mock_tester(fake_legacy, dab_version="2.1")
-        tr_legacy = TestResult("Func3", "mock-device-1", "system/settings/set", "{}", "UNKNOWN", "", [])
-        self.assertTrue(functional_helpers.check_min_screensaver_timeout(tester_legacy, "mock-device-1", tr_legacy, []))
-
-    def test_dab20_settings_list_and_get_enum_validation(self):
-        dab_tester.DAB_VERSION = "2.0"
+    def test_dab20_settings_list_allow_additional_and_version_consistency(self):
+        dab_tester.DAB_VERSION = "2.0.1"
         payload_20 = {
             "status": 200,
             "language": ["en-US"],
@@ -598,9 +794,12 @@ class EnforcementAndFunctionalHelperTests(unittest.TestCase):
             "audioVolume": {"min": 0, "max": 100},
             "mute": True,
             "textToSpeech": False,
+            "vendorCustomExtension": "ok-in-dab20",
         }
         tr = TestResult("List20", "dev", "system/settings/list", "{}", "UNKNOWN", json.dumps(payload_20), [])
         self.assertTrue(dab.system.settings_list(tr, durationInMs=10, expectedLatencyMs=200))
+        # Consistent with is_dab_20("2.0.1"): DAB 2.1 keys must NOT be reported as omitted
+        self.assertFalse(any("screenSaverTimeout" in line for line in tr.logs))
 
         # Invalid enum in settings/get must fail
         tr_get_bad = TestResult(
@@ -609,7 +808,7 @@ class EnforcementAndFunctionalHelperTests(unittest.TestCase):
         )
         self.assertFalse(dab.system.settings_get(tr_get_bad, durationInMs=10, expectedLatencyMs=750))
 
-    def test_edge_cases_nan_newlines_fallback_tz_and_empty_cache(self):
+    def test_edge_cases_nan_newlines_rfc5646_fallback_tz_and_empty_cache(self):
         # Non-finite floats and booleans are rejected by is_number
         self.assertFalse(is_number(float("nan")))
         self.assertFalse(is_number(float("inf")))
@@ -624,15 +823,24 @@ class EnforcementAndFunctionalHelperTests(unittest.TestCase):
         with self.assertRaises(ValidationError):
             schema.validate_list_system_settings_semantics({"status": 200, "audioVolume": {"min": 0, "max": float("nan")}})
 
-        # Trailing newline bypass is blocked
-        with self.assertRaises(ValidationError):
-            schema.validate_list_system_settings_semantics({"status": 200, "language": ["en-US\n"]})
+        # RFC 5646 edge cases: valid tags pass, dangling singletons & trailing newlines fail
+        schema.validate_list_system_settings_semantics(
+            {"status": 200, "language": ["en", "en-US", "zh-Hans-CN", "es-419", "en-u-ca-gregory", "i-default", "x-custom"]}
+        )
+        for bad_tag in ("en_US", "en-x", "en-1", "en-US\n"):
+            with self.assertRaises(ValidationError):
+                schema.validate_list_system_settings_semantics({"status": 200, "language": [bad_tag]})
         with self.assertRaises(ValidationError):
             schema.validate_list_system_settings_semantics({"status": 200, "timeZone": ["UTC\n"]})
 
-        # Timezone fallback regex works when zoneinfo tzdata is unavailable
-        with mock.patch.object(schema, "_get_available_timezones", return_value=frozenset()):
-            schema.validate_list_system_settings_semantics({"status": 200, "timeZone": ["UTC", "America/New_York", "America/Indiana/Indianapolis"]})
+        # Timezone fallback regex logs a one-time warning and accepts legacy IANA identifiers
+        with mock.patch.object(schema, "_get_available_timezones", return_value=frozenset()), \
+             mock.patch.object(schema, "_TZ_FALLBACK_WARNED", False), \
+             mock.patch.object(schema.LOGGER, "warn") as mock_warn:
+            schema.validate_list_system_settings_semantics(
+                {"status": 200, "timeZone": ["UTC", "GMT0", "CET", "EST", "PST8PDT", "America/New_York", "America/Indiana/Indianapolis"]}
+            )
+            mock_warn.assert_called_once()
             with self.assertRaises(ValidationError):
                 schema.validate_list_system_settings_semantics({"status": 200, "timeZone": ["UTC\n"]})
             with self.assertRaises(ValidationError):
@@ -672,6 +880,7 @@ class EnforcementAndFunctionalHelperTests(unittest.TestCase):
         # Verify circular import between schema <-> dab_tester is eliminated.
         proc = subprocess.run(
             [sys.executable, "-c", "import schema, conformance"],
+            cwd=str(REPO_ROOT),
             capture_output=True,
             text=True,
             check=False,

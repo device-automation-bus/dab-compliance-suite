@@ -3,6 +3,7 @@ from dab_tester import YesNoQuestion, Default_Validations
 import jsons
 from schema import (
     dab_response_validator,
+    is_dab_20,
     KNOWN_SYSTEM_SETTINGS_20,
     KNOWN_SYSTEM_SETTINGS_21,
 )
@@ -98,7 +99,8 @@ def settings_list(test_result, durationInMs=0, expectedLatencyMs=0):
 
     Caches validated ``200`` responses in :class:`EnforcementManager`. If schema
     validation fails, clears the cache so downstream ``system/settings/set``
-    tests may still re-fetch and evaluate individual settings independently.
+    tests may still re-fetch the raw response and evaluate individual settings
+    independently.
     """
     try:
         response = jsons.loads(test_result.response)
@@ -137,7 +139,7 @@ def settings_list(test_result, durationInMs=0, expectedLatencyMs=0):
     EnforcementManager().set_supported_settings(response)
 
     version = getattr(dab_tester, "DAB_VERSION", None) or "2.0"
-    known_keys = KNOWN_SYSTEM_SETTINGS_20 if version == "2.0" else KNOWN_SYSTEM_SETTINGS_21
+    known_keys = KNOWN_SYSTEM_SETTINGS_20 if is_dab_20(version) else KNOWN_SYSTEM_SETTINGS_21
 
     # Informative log for omitted optional settings (do not fail per DAB spec).
     omitted = []

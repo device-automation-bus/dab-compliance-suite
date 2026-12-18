@@ -5,6 +5,7 @@ from util.enforcement_manager import ValidateCode
 from util.settings_resolver import (
     DYNAMIC_ALTERNATIVE,
     DYNAMIC_INVALID,
+    READ_ONLY_SETTINGS,
     extract_settings_map,
     is_setting_descriptor_supported,
     is_value_supported,
@@ -23,6 +24,8 @@ class DabChecker:
 
         # Keep track of the dynamically selected ContentEntry for content/open post-check
         self._last_opened_content_entry = None
+        # Avoid repeatedly hammering a failing/timing-out system/settings/list endpoint.
+        self._settings_list_failures = {}
 
     def __parse_single_setting_request(self, dab_request_body):
         """Parse a single-key ``system/settings/set`` body into ``(key, value, err)``."""
@@ -46,16 +49,23 @@ class DabChecker:
         em = EnforcementManager()
         cached = em.get_supported_settings()
         if em.check_supported_settings() and isinstance(cached, dict) and cached.get("status") == 200:
+            self._settings_list_failures.pop(device_id, None)
             self.logger.info("Using cached system/settings/list data.")
             return extract_settings_map(cached), ""
+
+        if device_id in self._settings_list_failures:
+            return None, self._settings_list_failures[device_id]
 
         self.logger.info("Fetching system/settings/list from device...")
         resp = self.__execute_cmd(device_id, "system/settings/list", "{}")
         if not resp or not isinstance(resp, dict) or resp.get("status") != 200:
             last = self.dab_tester.dab_client.last_error_code()
             self.logger.warn(f"system/settings/list unavailable (error {last}).")
-            return None, f"\nsystem/settings/list unavailable (error {last}); cannot verify setting support.\n"
+            err_log = f"\nsystem/settings/list unavailable (error {last}); cannot verify setting support.\n"
+            self._settings_list_failures[device_id] = err_log
+            return None, err_log
 
+        self._settings_list_failures.pop(device_id, None)
         em.set_supported_settings(resp)
         settings_map = extract_settings_map(resp)
         self.logger.info("Cached system/settings/list from device.")
@@ -92,6 +102,11 @@ class DabChecker:
             else:
                 body_str = json.dumps(dab_request_body)
             return body_str, None, ValidateCode.UNCERTAIN, f"\nsystem/settings/set: could not parse request ({parse_err}).\n"
+
+        if request_key in READ_ONLY_SETTINGS:
+            reason = f"'{request_key}' is read-only/OS-managed and cannot be set via system/settings/set."
+            self.logger.info(reason)
+            return None, None, ValidateCode.UNSUPPORT, f"\n{reason}\n"
 
         settings_map, err_log = self.__ensure_supported_settings(device_id)
         if settings_map is None:
@@ -137,28 +152,34 @@ class DabChecker:
 
         # Positive test: select a supported alternative value different from current_value.
         if raw_value == DYNAMIC_ALTERNATIVE:
-            selected, _changed, note = select_alternative_value(
+            selected, changed, note = select_alternative_value(
                 settings_map, request_key, current_value=current_value, has_current=has_current
             )
             if selected is None:
                 return None, None, ValidateCode.UNSUPPORT, f"\n{note}\n"
             resolved_body = json.dumps({request_key: selected})
             log_lines.append(f"[INFO] {note}")
+            if not changed:
+                restore_request = None
             return resolved_body, restore_request, ValidateCode.SUPPORT, "\n".join(log_lines)
 
         # Explicit literal positive payload (e.g. custom test case): keep if supported, else adapt.
         if is_value_supported(settings_map, request_key, raw_value):
             resolved_body = json.dumps({request_key: raw_value})
             log_lines.append(f"[INFO] Explicit value {raw_value!r} for '{request_key}' is supported by system/settings/list.")
+            if has_current and values_equal(raw_value, current_value):
+                restore_request = None
             return resolved_body, restore_request, ValidateCode.SUPPORT, "\n".join(log_lines)
 
-        selected, _changed, note = select_alternative_value(
+        selected, changed, note = select_alternative_value(
             settings_map, request_key, current_value=current_value, has_current=has_current
         )
         if selected is None:
             return None, None, ValidateCode.UNSUPPORT, f"\n{note}\n"
         resolved_body = json.dumps({request_key: selected})
         log_lines.append(f"[INFO] Requested value {raw_value!r} not in system/settings/list; {note}")
+        if not changed:
+            restore_request = None
         return resolved_body, restore_request, ValidateCode.SUPPORT, "\n".join(log_lines)
 
     def __execute_cmd(self, device_id, dab_topic, dab_body):
@@ -248,6 +269,11 @@ class DabChecker:
         if parse_err is not None:
             self.logger.warn(f"settings/set precheck: invalid request body ({parse_err}).")
             return ValidateCode.UNCERTAIN, f"\nsettings/set: invalid request body ({parse_err}); UNCERTAIN.\n"
+
+        if request_key in READ_ONLY_SETTINGS:
+            reason = f"'{request_key}' is read-only/OS-managed and cannot be set via system/settings/set."
+            self.logger.info(reason)
+            return None, None, ValidateCode.UNSUPPORT, f"\n{reason}\n"
 
         settings_map, err_log = self.__ensure_supported_settings(device_id)
         if settings_map is None:

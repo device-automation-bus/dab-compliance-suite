@@ -1,8 +1,10 @@
+import json
 import re
 import zoneinfo
 from jsonschema import validate, ValidationError
 import jsons
 from packaging.version import Version, InvalidVersion
+from logger import LOGGER
 from util.settings_resolver import is_number
 
 # DabRequest
@@ -385,9 +387,7 @@ def _build_settings_list_schema(properties, allow_additional=True):
     Unsupported optional settings may be omitted on status 200 per DAB spec.
     """
     then_branch = {"properties": properties}
-    if not allow_additional:
-        then_branch["additionalProperties"] = False
-    return {
+    schema_obj = {
         "type": "object",
         "properties": {"status": {"type": "integer"}},
         "required": ["status"],
@@ -398,6 +398,10 @@ def _build_settings_list_schema(properties, allow_additional=True):
             "required": ["error"],
         },
     }
+    if not allow_additional:
+        then_branch["additionalProperties"] = False
+        schema_obj["unevaluatedProperties"] = False
+    return schema_obj
 
 
 # ListSystemSettings
@@ -440,15 +444,33 @@ system_settings_schema = {
     "identifierForAdvertising": {"type": "string"},
 }
 
-_RFC5646_RE = re.compile(r"^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{1,8})*\Z")
+# Lightweight BCP 47 / RFC 5646 tag syntax check: primary language + 2..8 char
+# subtags and non-dangling singleton extensions, plus grandfathered/private i-/x- tags.
+_RFC5646_RE = re.compile(
+    r"^(?:[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})*(?:-[A-Za-z](?:-[A-Za-z0-9]{2,8})+)*|[ix](?:-[A-Za-z0-9]{1,8})+)\Z"
+)
 _IANA_TZ_FALLBACK_RE = re.compile(
-    r"^(?:UTC|GMT|Etc/[A-Za-z0-9_+-]+|[A-Za-z_]+(?:/[A-Za-z0-9_+-]+){1,2})\Z"
+    r"^(?:UTC|GMT0?|CET|EST|MST|HST|EET|MET|WET|EST5EDT|CST6CDT|MST7MDT|PST8PDT"
+    r"|Etc/[A-Za-z0-9_+-]+|[A-Za-z_]+(?:/[A-Za-z0-9_+-]+){1,2})\Z"
 )
 _AVAILABLE_TIMEZONES = None
+_TZ_FALLBACK_WARNED = False
+
+
+def _reject_non_finite_constant(token):
+    """Reject RFC 8259-invalid ``NaN``/``Infinity`` tokens during strict JSON parsing."""
+    raise ValidationError(f"Non-standard JSON numeric constant {token!r} is not allowed.")
+
+
+def _loads_strict_json(response):
+    """Parse JSON strictly, rejecting ``NaN``, ``Infinity``, and ``-Infinity``."""
+    if isinstance(response, str):
+        return json.loads(response, parse_constant=_reject_non_finite_constant)
+    return response
 
 
 def _get_available_timezones():
-    """Return cached IANA timezone names from stdlib ``zoneinfo``, or empty set."""
+    """Return cached IANA timezone names from stdlib ``zoneinfo`` (backed by ``tzdata``)."""
     global _AVAILABLE_TIMEZONES
     if _AVAILABLE_TIMEZONES is None:
         try:
@@ -459,7 +481,7 @@ def _get_available_timezones():
 
 
 def _validate_language_tag(tag, field_name="language"):
-    """Raise ValidationError if ``tag`` is not a valid RFC 5646 language tag."""
+    """Raise ValidationError if ``tag`` fails lightweight RFC 5646 syntax validation."""
     if not isinstance(tag, str) or not _RFC5646_RE.match(tag):
         raise ValidationError(
             f"Invalid RFC 5646 language tag {tag!r} in '{field_name}'."
@@ -468,17 +490,38 @@ def _validate_language_tag(tag, field_name="language"):
 
 def _validate_timezone(tz, field_name="timeZone"):
     """Raise ValidationError if ``tz`` is not a valid IANA time zone identifier."""
+    global _TZ_FALLBACK_WARNED
     if not isinstance(tz, str) or not tz:
         raise ValidationError(f"Invalid IANA timeZone {tz!r} in '{field_name}'.")
     available = _get_available_timezones()
     if available:
         if tz not in available:
             raise ValidationError(f"Unknown IANA timeZone {tz!r} in '{field_name}'.")
-    elif not _IANA_TZ_FALLBACK_RE.match(tz):
-        raise ValidationError(f"Invalid IANA timeZone format {tz!r} in '{field_name}'.")
+    else:
+        if not _TZ_FALLBACK_WARNED:
+            _TZ_FALLBACK_WARNED = True
+            LOGGER.warn(
+                "zoneinfo has no IANA timezone database on this host; falling back to regex validation. "
+                "Install 'tzdata' (from requirements.txt) for exact IANA timezone validation."
+            )
+        if not _IANA_TZ_FALLBACK_RE.match(tz):
+            raise ValidationError(f"Invalid IANA timeZone format {tz!r} in '{field_name}'.")
 
 
-def _is_dab_20(dab_version):
+def _validate_output_resolution(res, field_name="outputResolution"):
+    """Validate finite positive ``width``, ``height``, and ``frequency`` on a resolution dict."""
+    if not isinstance(res, dict):
+        raise ValidationError(f"'{field_name}' entries must be objects.")
+    for dim in ("width", "height"):
+        val = res.get(dim)
+        if isinstance(val, bool) or not isinstance(val, int) or val <= 0:
+            raise ValidationError(f"'{field_name}.{dim}' must be a positive integer (got {val!r}).")
+    freq = res.get("frequency")
+    if not is_number(freq) or freq <= 0:
+        raise ValidationError(f"'{field_name}.frequency' must be a positive finite number (got {freq!r}).")
+
+
+def is_dab_20(dab_version):
     """Return True when ``dab_version`` is strictly older than DAB 2.1."""
     try:
         return Version(str(dab_version)) < Version("2.1")
@@ -486,16 +529,19 @@ def _is_dab_20(dab_version):
         return str(dab_version).startswith("2.0")
 
 
-def validate_list_system_settings_semantics(data):
+def validate_list_system_settings_semantics(data, dab_version=None):
     """Validate DAB 2.0/2.1 semantic constraints on ``system/settings/list``.
 
-    Checks finite numeric bounds (``min <= max``), PR #9 ``screenSaverTimeout``
-    fixed-option ordering and boundary equality, consistency between deprecated
+    Checks finite numeric bounds (``min <= max``), positive finite
+    ``outputResolution`` fields, PR #9 ``screenSaverTimeout`` fixed-option
+    ordering and boundary equality, consistency between deprecated
     ``screenSaverMinTimeout`` and ``screenSaverTimeout.min``, RFC 5646 language
     tags, and IANA time zones.
 
     Args:
         data: Parsed ``system/settings/list`` JSON response dictionary.
+        dab_version: Optional DAB version string; when strictly ``< 2.1``,
+            only DAB 2.0 semantic constraints are enforced.
 
     Raises:
         jsonschema.ValidationError: If any semantic invariant is violated.
@@ -503,7 +549,14 @@ def validate_list_system_settings_semantics(data):
     if not isinstance(data, dict) or data.get("status") != 200:
         return
 
-    for key in ("audioVolume", "brightness", "contrast", "screenSaverTimeout"):
+    dab_20_only = dab_version is not None and is_dab_20(dab_version)
+
+    if "outputResolution" in data and isinstance(data["outputResolution"], list):
+        for entry in data["outputResolution"]:
+            _validate_output_resolution(entry, "outputResolution")
+
+    range_keys = ("audioVolume",) if dab_20_only else ("audioVolume", "brightness", "contrast", "screenSaverTimeout")
+    for key in range_keys:
         if key in data:
             desc = data[key]
             if not isinstance(desc, dict):
@@ -514,40 +567,47 @@ def validate_list_system_settings_semantics(data):
             if mn > mx:
                 raise ValidationError(f"'{key}' has invalid range: min ({mn}) > max ({mx}).")
 
+    if "language" in data and isinstance(data["language"], list):
+        for tag in data["language"]:
+            _validate_language_tag(tag, "language")
+
+    if dab_20_only:
+        return
+
     if "screenSaverTimeout" in data:
         sst = data["screenSaverTimeout"]
+        if sst["min"] < 0 or sst["max"] < 0:
+            raise ValidationError("'screenSaverTimeout' min and max must be non-negative.")
         if "values" in sst:
             vals = sst["values"]
-            if not isinstance(vals, list) or not vals or not all(is_number(v) for v in vals):
-                raise ValidationError("'screenSaverTimeout.values' must be a non-empty array of finite numbers.")
+            if not isinstance(vals, list) or not vals or not all(is_number(v) and v >= 0 for v in vals):
+                raise ValidationError("'screenSaverTimeout.values' must be a non-empty array of non-negative finite numbers.")
             for i in range(len(vals) - 1):
                 if vals[i] >= vals[i + 1]:
                     raise ValidationError(
                         f"'screenSaverTimeout.values' must be sorted strictly ascending: {vals!r}."
                     )
-            if float(vals[0]) != float(sst["min"]):
+            if vals[0] != sst["min"]:
                 raise ValidationError(
                     f"'screenSaverTimeout.min' ({sst['min']}) must equal first entry of 'values' ({vals[0]})."
                 )
-            if float(vals[-1]) != float(sst["max"]):
+            if vals[-1] != sst["max"]:
                 raise ValidationError(
                     f"'screenSaverTimeout.max' ({sst['max']}) must equal last entry of 'values' ({vals[-1]})."
                 )
 
-    if "screenSaverMinTimeout" in data and not is_number(data["screenSaverMinTimeout"]):
-        raise ValidationError("'screenSaverMinTimeout' must be a finite number.")
+    if "screenSaverMinTimeout" in data:
+        min_timeout = data["screenSaverMinTimeout"]
+        if not is_number(min_timeout) or min_timeout < 0:
+            raise ValidationError("'screenSaverMinTimeout' must be a non-negative finite number.")
 
     if "screenSaverMinTimeout" in data and "screenSaverTimeout" in data:
         min_timeout = data["screenSaverMinTimeout"]
         sst_min = data["screenSaverTimeout"]["min"]
-        if float(min_timeout) != float(sst_min):
+        if min_timeout != sst_min:
             raise ValidationError(
                 f"Deprecated 'screenSaverMinTimeout' ({min_timeout}) must equal 'screenSaverTimeout.min' ({sst_min})."
             )
-
-    if "language" in data and isinstance(data["language"], list):
-        for tag in data["language"]:
-            _validate_language_tag(tag, "language")
 
     if "timeZone" in data and isinstance(data["timeZone"], list):
         for tz in data["timeZone"]:
@@ -561,13 +621,18 @@ def validate_system_settings_semantics(data):
         data: Parsed response dictionary.
 
     Raises:
-        jsonschema.ValidationError: If language, timeZone, or numeric fields are invalid.
+        jsonschema.ValidationError: If language, timeZone, outputResolution, or
+            numeric fields are invalid.
     """
     if not isinstance(data, dict) or data.get("status") != 200:
         return
+    if "outputResolution" in data:
+        _validate_output_resolution(data["outputResolution"], "outputResolution")
     for key in ("audioVolume", "brightness", "contrast", "screenSaverTimeout"):
         if key in data and not is_number(data[key]):
             raise ValidationError(f"'{key}' must be a finite number.")
+    if "screenSaverTimeout" in data and data["screenSaverTimeout"] < 0:
+        raise ValidationError("'screenSaverTimeout' must be non-negative.")
     if "language" in data:
         _validate_language_tag(data["language"], "language")
     if "timeZone" in data:
@@ -1136,22 +1201,22 @@ class dab_response_validator(object):
         import dab_tester  # Lazy import avoids circular schema <-> dab_tester load.
 
         dab_version = dab_tester.DAB_VERSION or "2.0"
-        data = jsons.loads(response)
-        schema = list_system_settings_schema_20 if _is_dab_20(dab_version) else list_system_settings_schema_21
+        data = _loads_strict_json(response)
+        schema = list_system_settings_schema_20 if is_dab_20(dab_version) else list_system_settings_schema_21
         validate(instance=data, schema=schema)
-        validate_list_system_settings_semantics(data)
+        validate_list_system_settings_semantics(data, dab_version=dab_version)
 
     @staticmethod
     def validate_get_system_settings_response_schema(response):
         """Validate ``system/settings/get`` JSON schema and semantic constraints."""
-        data = jsons.loads(response)
+        data = _loads_strict_json(response)
         validate(instance=data, schema=get_system_settings_response_schema)
         validate_system_settings_semantics(data)
 
     @staticmethod
     def validate_set_system_settings_response_schema(response):
         """Validate ``system/settings/set`` JSON schema and semantic constraints."""
-        data = jsons.loads(response)
+        data = _loads_strict_json(response)
         validate(instance=data, schema=set_system_settings_response_schema)
         validate_system_settings_semantics(data)
 
