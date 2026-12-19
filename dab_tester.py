@@ -737,7 +737,10 @@ class DabTester:
                     durationInMs = int((end - start).total_seconds() * 1000)
 
                     try:
-                        validate_result = validate_output_function(test_result, durationInMs, expected_response)
+                        if getattr(validate_output_function, "takes_tester", False):
+                            validate_result = validate_output_function(test_result, durationInMs, expected_response, tester=self)
+                        else:
+                            validate_result = validate_output_function(test_result, durationInMs, expected_response)
                         if validate_result == True:
                             validate_result, checker_log = self.dab_checker.check(device_id, dab_request_topic, dab_request_body)
                             if checker_log:
@@ -798,9 +801,10 @@ class DabTester:
             except Exception as e:
                 test_result.test_result = "SKIPPED"
                 log(test_result, f"\033[1;34m[ SKIPPED - Internal Error ]\033[0m {str(e)}")
-            if dab_request_topic not in self.HEAVY_TOPICS and resp_text:
+            final_resp_text = test_result.response if isinstance(test_result.response, str) else resp_text
+            if dab_request_topic not in self.HEAVY_TOPICS and final_resp_text:
                 try:
-                    text = str(resp_text)  # no trimming
+                    text = str(final_resp_text)  # no trimming
 
                     # If response looks like "['{', 'status: 200', ...]" try to merge it to JSON text
                     if text.startswith('[') and text.endswith(']'):
@@ -858,9 +862,9 @@ class DabTester:
                             for chunk in chunks:
                                 log(test_result, str(chunk))
                         else:
-                            log(test_result, resp_text)
+                            log(test_result, final_resp_text)
                     except Exception:
-                        log(test_result, resp_text)
+                        log(test_result, final_resp_text)
 
 
 
@@ -889,12 +893,13 @@ class DabTester:
                     stop_runtime_install_bridge()
                 except Exception:
                     pass
-            # Always try to go back Home after the test, regardless of outcome/early return/exception.
-            try:
-                self.return_to_home_after_test(device_id)
-            except Exception:
-                # best-effort cleanup; never let this affect runner flow
-                pass
+            # Always try to go back Home after the test, except after restart or tests that opt out.
+            if dab_request_topic != "system/restart" and not getattr(validate_output_function, "skip_return_to_home", False):
+                try:
+                    self.return_to_home_after_test(device_id)
+                except Exception:
+                    # best-effort cleanup; never let this affect runner flow
+                    pass
 
     def Execute_Functional_Tests(self, device_id, functional_tests, test_result_output_path=""):
         """
