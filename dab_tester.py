@@ -14,6 +14,7 @@ from util.enforcement_manager import EnforcementManager
 from util.enforcement_manager import ValidateCode
 from util.config_loader import resolve_body_or_raise, PayloadConfigError
 from util.output_image_handler import handle_output_image_response
+from util.settings_resolver import values_equal
 from sys import exit as sys_exit
 import re
 import time
@@ -162,18 +163,6 @@ class DabTester:
                     return None
                 log(test_result, f"[INFO] Captured original power mode: {original!r}.")
                 return ("system/power-mode/set", json.dumps({"powerMode": original}), {"powerMode": original})
-
-            if topic == "system/settings/set":
-                if self.execute_cmd(device_id, "system/settings/get", "{}") != 0:
-                    log(test_result, "[WARN] Could not read the original settings; restore skipped.")
-                    return None
-                current = self._response_object(self.dab_client.response())
-                restore_values = {key: current[key] for key in requested if key in current}
-                if not restore_values:
-                    log(test_result, "[WARN] None of the changed settings were returned; restore skipped.")
-                    return None
-                log(test_result, f"[INFO] Captured original values for: {', '.join(restore_values)}.")
-                return ("system/settings/set", json.dumps(restore_values), restore_values)
         except Exception as error:
             log(test_result, f"[WARN] Could not capture original state; restore skipped. {error}")
         return None
@@ -194,7 +183,7 @@ class DabTester:
                 mismatches = {
                     key: (expected, current.get(key))
                     for key, expected in expected_values.items()
-                    if current.get(key) != expected
+                    if key not in current or not values_equal(current.get(key), expected)
                 }
                 if mismatches:
                     log(test_result, f"[WARN] Restore verification failed for '{topic}': {mismatches}. Manual restore may be required.")
@@ -639,38 +628,40 @@ class DabTester:
             # Initialize result object for logging and reporting
             test_result = TestResult(to_test_id(f"{dab_request_topic}/{test_title}"), device_id, dab_request_topic, dab_request_body, "UNKNOWN", "", [])
 
-            if dab_request_topic in {"system/settings/set", "system/power-mode/set"}:
+            if dab_request_topic == "system/settings/set":
+                try:
+                    resolved_body, restore_request, vc, resolve_log = self.dab_checker.resolve_settings_set_request(
+                        device_id, dab_request_body, is_negative=is_negative
+                    )
+                except Exception as e:
+                    test_result.test_result = "SKIPPED"
+                    log(test_result, f"\033[1;34m[ SKIPPED - Internal Error During Settings Resolution ]\033[0m {str(e)}")
+                    total_ms = int((time.time() - section_wall_start) * 1000)
+                    self.logger.test_end(outcome=test_result.test_result, duration_ms=total_ms)
+                    return test_result
+                if resolve_log:
+                    log(test_result, resolve_log)
+                if vc == ValidateCode.UNSUPPORT:
+                    test_result.test_result = "OPTIONAL_FAILED"
+                    log(test_result, "\033[1;33m[ OPTIONAL_FAILED - Unsupported by device capability lists ]\033[0m")
+                    total_ms = int((time.time() - section_wall_start) * 1000)
+                    self.logger.test_end(outcome=test_result.test_result, duration_ms=total_ms)
+                    return test_result
+                if resolved_body is not None:
+                    dab_request_body = resolved_body
+                    test_result.request = dab_request_body
+                    log(test_result, f"[INFO] Effective request body for 'system/settings/set': {dab_request_body}")
+            elif dab_request_topic == "system/power-mode/set":
                 restore_request = self._capture_restore_request(
                     device_id, dab_request_topic, dab_request_body, test_result
                 )
-
-            # ------------------------------------------------------------------------
-            # Capability filter 
-            # Gate topics that depend on settings lists. If unsupported ⇒ OPTIONAL_FAILED.
-            # Uses dab_checker.precheck(...) so it can consult system/settings/list.
-            # Runs for both positive and negative tests (keeps rest of logic intact).
-            # ------------------------------------------------------------------------
-            try:
-                if dab_request_topic in {"system/settings/set"}:
-                    vc, cap_log = self.dab_checker.precheck(device_id, dab_request_topic, dab_request_body)
-                    if vc == ValidateCode.UNSUPPORT:
-                        test_result.test_result = "OPTIONAL_FAILED"
-                        if cap_log:
-                            log(test_result, cap_log)
-                        log(test_result, "\033[1;33m[ OPTIONAL_FAILED - Unsupported by device capability lists ]\033[0m")
-                        total_ms = int((time.time() - section_wall_start) * 1000)
-                        self.logger.test_end(outcome=test_result.test_result, duration_ms=total_ms)
-                        return test_result
-            except Exception:
-                # do not alter flow on capability check errors; continue to existing checks
-                pass
 
             # ------------------------------------------------------------------------
             # If precheck is supported and this is not a negative test case
             # Use precheck to determine if operation is supported
             # Optional precheck for non-negative tests
             # ------------------------------------------------------------------------
-            if not is_negative:
+            if not is_negative and dab_request_topic != "system/settings/set":
                 validate_code, prechecker_log = self.dab_checker.precheck(device_id, dab_request_topic, dab_request_body)
                 if validate_code == ValidateCode.UNSUPPORT:
                     test_result.test_result = "OPTIONAL_FAILED"
@@ -880,7 +871,8 @@ class DabTester:
                 })
             if dab_request_topic == "content/open":
                 self.dab_checker.clear_opened_content_entry()
-            if test_result is not None and state_change_attempted:
+            # Skip redundant restore when the device cleanly rejected the request.
+            if test_result is not None and state_change_attempted and status_code not in (400, 404, 501):
                 self._restore_request(device_id, restore_request, test_result)
             if dab_request_topic == "applications/install":
                 try:

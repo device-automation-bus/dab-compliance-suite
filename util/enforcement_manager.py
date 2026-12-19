@@ -7,6 +7,11 @@ import json
 import os
 import shutil
 import time
+from util.settings_resolver import (
+    extract_settings_map,
+    is_setting_descriptor_supported,
+    is_value_supported,
+)
 
 class Resolution:
     width: int
@@ -118,36 +123,42 @@ class EnforcementManager:
 
     def is_setting_supported(self, setting, value = None):
         """
-        Checks if a setting is supported by the target.
+        Checks if a setting (and optionally a specific value) is supported by the target.
 
         Args:
             setting: The name of the setting.
+            value: Optional value to verify against the advertised descriptor.
 
         Returns:
             ValidateCode.SUPPORT, target supports the setting.
             ValidateCode.UNSUPPORT, target doesn't support the setting.
             ValidateCode.UNCERTAIN, uncertain whether the target support the setting.
         """
+        raw = self.supported_settings
+        if isinstance(raw, str):
+            try:
+                raw = json.loads(raw)
+            except Exception:
+                return ValidateCode.UNCERTAIN
 
-        if not self.supported_settings:
+        if not isinstance(raw, dict) or not raw:
             return ValidateCode.UNCERTAIN
 
-        if isinstance(self.supported_settings.get(setting), List) and value in self.supported_settings.get(setting):
-            return ValidateCode.SUPPORT
+        if "status" in raw and raw.get("status") != 200:
+            return ValidateCode.UNCERTAIN
 
-        if isinstance(self.supported_settings.get(setting), bool) and self.supported_settings.get(setting):
-            return ValidateCode.SUPPORT
+        settings_map = extract_settings_map(raw)
+        if not settings_map and raw.get("status") != 200:
+            return ValidateCode.UNCERTAIN
 
-        if (
-               setting == 'audioVolume' and
-               isinstance(self.supported_settings.get(setting), Dict) and
-               any('min' in d for d in self.supported_settings.get(setting)) and
-               any('max' in d for d in self.supported_settings.get(setting)) and
-               self.supported_settings.get(setting)['min'] != self.supported_settings.get(setting)['max']
-           ):
-            return ValidateCode.SUPPORT
+        supported, _ = is_setting_descriptor_supported(settings_map, setting)
+        if not supported:
+            return ValidateCode.UNSUPPORT
 
-        return ValidateCode.UNSUPPORT
+        if value is not None:
+            return ValidateCode.SUPPORT if is_value_supported(settings_map, setting, value) else ValidateCode.UNSUPPORT
+
+        return ValidateCode.SUPPORT
 
     def add_supported_application(self, application):
         self.supported_applications.add(application)
