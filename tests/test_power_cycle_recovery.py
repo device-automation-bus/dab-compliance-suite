@@ -40,6 +40,10 @@ class FakePowerCycleClient:
         self._last_response = json.dumps({"status": 200, "healthy": True})
         self.timeouts_seen = []
         self.ensure_connected_calls = []
+        self.disconnect_calls = 0
+
+    def disconnect(self):
+        self.disconnect_calls += 1
 
     def start_recovery_window(self):
         self.phase = "recovering"
@@ -230,6 +234,7 @@ class PowerCycleRecoveryTests(unittest.TestCase):
         )
 
         self.assertTrue(ok)
+        self.assertEqual(client.disconnect_calls, 1)
         self.assertGreater(len(client.ensure_connected_calls), 1)
         # First call(s) force a fresh socket until broker comes back; once up, force=False.
         self.assertTrue(client.ensure_connected_calls[0][1])
@@ -403,6 +408,9 @@ class DabClientReconnectTests(unittest.TestCase):
              mock.patch("dab_client.mqtt.Client") as mock_mqtt_cls:
             self.assertFalse(client.ensure_connected(timeout=1.0, force=True))
             mock_mqtt_cls.assert_not_called()
+            # Stale half-open client is torn down immediately before waiting on reboot
+            fake_mqtt.disconnect.assert_called_once()
+            fake_mqtt.loop_stop.assert_called_once()
             self.assertIs(client._DabClient__client, fake_mqtt)
 
     def test_force_reconnect_replaces_half_open_client_and_closes_old(self):

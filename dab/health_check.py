@@ -137,6 +137,15 @@ def power_cycle_recovery(
 
     log(test_result, f"[OK] Device '{device_id}' is confirmed OFFLINE.")
 
+    # Close the stale/half-open MQTT client right away so paho-mqtt's background thread
+    # does not later raise unhandled TimeoutError (ETIMEDOUT) while waiting for boot.
+    disconnect_fn = getattr(dab_client, "disconnect", None)
+    if callable(disconnect_fn):
+        try:
+            disconnect_fn()
+        except Exception:
+            pass
+
     # Phase 2: Reconnect physical power and verify automatic DAB recovery within 120s.
     log(
         test_result,

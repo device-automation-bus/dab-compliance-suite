@@ -51,7 +51,7 @@ class DabClient:
             self.__lock.release()
 
     def disconnect(self):
-        self.__client.disconnect()
+        self._close_client(self.__client)
 
     def connect(self,broker_address,broker_port):
         # Connection errors are left to the caller, which owns the CLI output
@@ -87,6 +87,14 @@ class DabClient:
         if not self._broker_address or not self._broker_port:
             return False
 
+        old_client = self.__client
+        closed_old = False
+        if force and old_client.is_connected():
+            # Tear down the stale/half-open socket immediately so paho-mqtt's network
+            # thread does not later crash with unhandled ETIMEDOUT while device boots.
+            self._close_client(old_client)
+            closed_old = True
+
         deadline = time.monotonic() + max(0.2, float(timeout))
         probe_timeout = max(0.2, min(float(timeout), 2.0))
         try:
@@ -95,7 +103,6 @@ class DabClient:
         except OSError:
             return False
 
-        old_client = self.__client
         new_client = mqtt.Client(f"mqtt5_client_{uuid.uuid4().hex[:8]}", protocol=mqtt.MQTTv5)
         new_client.reconnect_delay_set(min_delay=1, max_delay=5)
         try:
@@ -108,7 +115,8 @@ class DabClient:
         while time.monotonic() < deadline:
             if new_client.is_connected():
                 self.__client = new_client
-                self._close_client(old_client)
+                if not closed_old:
+                    self._close_client(old_client)
                 return True
             sleep(0.1)
 
